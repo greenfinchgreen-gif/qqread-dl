@@ -302,14 +302,12 @@ class VipPipeline:
             self._font_cache[url] = p
         return p
 
-    def decode(self, data: dict, cid: int) -> str:
-        """VIP 章 data → 正文纯文本。"""
+    def _decode_font(self, html: str, data: dict, cid: int) -> str:
+        """Fock 解出的 HTML → 正文纯文本（字体还原部分；无字体反爬时直接去标签）。"""
         from qqread_vip import _html_to_text
 
-        html = self.unlocker.unlock(data.get("content") or "", cid)
         if not data.get("fontEncrypt"):
             return _html_to_text(html)
-
         fr = data.get("fontResponse") or {}
         rbytes = bytes((fr.get("randomFont") or {}).get("data") or [])
         if not rbytes:
@@ -326,6 +324,39 @@ class VipPipeline:
         dec = self.master.fork(rbytes, fbytes, tag=f"c{cid}")
         txt, _stat = dec.decode(html, fr.get("css") or "", corpus_files=self.corpus)
         return txt
+
+    def decode(self, data: dict, cid: int) -> str:
+        """VIP 章 data → 正文纯文本（单章；批量失败时的回退也走这里）。"""
+        html = self.unlocker.unlock(data.get("content") or "", cid)
+        return self._decode_font(html, data, cid)
+
+    def decode_many(self, items: list[tuple], batch_size: int = 50) -> dict:
+        """批量解多章：Fock 解密一次 Node 进程解多章，字体还原仍逐章做。
+
+        items: [(pos, cid, data), ...]，pos 是章节在 plan 中的序号。
+        返回 {pos: 正文}；批量里失败的章不出现在结果中，
+        调用方用 decode() 逐章回退重试。
+        """
+        out: dict[int, str] = {}
+        by_pos = {pos: (cid, data) for pos, cid, data in items}
+        for i in range(0, len(items), batch_size):
+            chunk = items[i:i + batch_size]
+            jobs = [(pos, cid, (data.get("content") or ""))
+                    for pos, cid, data in chunk]
+            try:
+                unlocked = self.unlocker.unlock_many(jobs)
+            except Exception as e:  # noqa: BLE001
+                _log(f"  [VIP] 批量解密整组失败（{len(chunk)} 章），回退逐章: {e}")
+                unlocked = {}
+            for pos, cid, _data in chunk:
+                html = unlocked.get(pos)
+                if not html:
+                    continue
+                try:
+                    out[pos] = self._decode_font(html, by_pos[pos][1], cid)
+                except Exception as e:  # noqa: BLE001
+                    _log(f"  [VIP] 第 {pos + 1} 章字体还原失败（回退逐章）: {e}")
+        return out
 
 
 # ---------------- 四、按章序流式写入 ----------------
@@ -465,6 +496,9 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
     err_list: list[str] = []
     stat_lock = threading.Lock()
     counters = {"free": 0, "vip": 0}
+    vip_pending: list[tuple] = []  # 抓到的 VIP 章 (pos, cid, data)，第二阶段批量解密
+    vip_lock = threading.Lock()
+    denied_pos: dict[str, int | None] = {"pos": None}  # 首个无权限章的位置
 
     sess = f"已登录 {nick}" if nick else "匿名"
     if nick:
@@ -495,36 +529,36 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
         state, why = chapter_rights(data)
         if state == "denied":
             stop_event.set()
+            with vip_lock:
+                if denied_pos["pos"] is None:
+                    denied_pos["pos"] = pos
             writer.put(pos, "\n【遇无权限章节，停止整本】\n")
             _log(f"  cid={cid} 无权限（{why}），停止下载")
             return
+        if state == "vip":
+            # 只抓回来攒着，第二阶段一次 Node 进程批量解密（见本函数末尾）
+            if pipeline is None:
+                with err_lock:
+                    err_list.append(f"cid={cid}: 无 VIP 解密能力")
+                writer.put(pos, f"\n【第 {pos + 1} 章解密失败：无 VIP 解密能力】\n")
+                return
+            with vip_lock:
+                vip_pending.append((pos, cid, data))
+            return
+        # 免费章：明文直接写
+        from qqread_vip import _html_to_text
         try:
-            if state == "vip":
-                if pipeline is None:
-                    raise RuntimeError("无 VIP 解密能力")
-                text = pipeline.decode(data, cid)
-                with stat_lock:
-                    counters["vip"] += 1
-            else:
-                from qqread_vip import _html_to_text
-                text = _html_to_text(data.get("content") or "")
-                with stat_lock:
-                    counters["free"] += 1
+            text = _html_to_text(data.get("content") or "")
         except Exception as e:  # noqa: BLE001
             with err_lock:
                 err_list.append(f"cid={cid}: {e}")
             writer.put(pos, f"\n【第 {pos + 1} 章解密失败：{e}】\n")
             return
-
-        # 校验：VIP 章解出的字数应接近服务端给的 totalWords
-        tw = data.get("totalWords") or 0
+        with stat_lock:
+            counters["free"] += 1
         n = len("".join(text.split()))
-        flag = ""
-        if state == "vip" and tw and n < tw * 0.5:
-            flag = f"！（字数偏少 {n}/{tw}）"
         writer.put(pos, f"\n{cname}\n\n{text}\n")
-        _log(f"  [{writer.written}/{len(plan)}] {cname} "
-             f"({n} 字, {state}){flag}")
+        _log(f"  [{writer.written}/{len(plan)}] {cname} ({n} 字, free)")
 
     with ThreadPoolExecutor(max_workers=THREADS) as pool:
         futures = [pool.submit(job, i, c["cid"], c.get("chapterName", f"第{i+1}章"))
@@ -535,6 +569,44 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
             except Exception as e:  # noqa: BLE001
                 stop_event.set()
                 err_list.append(str(e))
+
+    # ---- 第二阶段：VIP 章批量解密 ----
+    # 免费章已在第一阶段随到随写；VIP 章攒在这里一次 Node 进程解多章，
+    # 避免每章 spawn 一次 Node（约 2s/次）。字体还原仍逐章做。
+    if pipeline is not None and vip_pending:
+        vip_pending.sort(key=lambda t: t[0])
+        if denied_pos["pos"] is not None:
+            # 遇无权限章即停：只解它之前的 VIP 章
+            vip_pending = [t for t in vip_pending if t[0] < denied_pos["pos"]]
+        if vip_pending:
+            _log(f"  [VIP] 批量解密 {len(vip_pending)} 章…")
+            t0 = time.time()
+            texts = pipeline.decode_many(vip_pending)
+            _log(f"  [VIP] 批量解密完成 {len(texts)}/{len(vip_pending)} 章，"
+                 f"耗时 {time.time() - t0:.1f}s")
+            for pos, cid, data in vip_pending:
+                text = texts.get(pos)
+                if text is None:
+                    # 批量里失败的章回退单章解密
+                    try:
+                        text = pipeline.decode(data, cid)
+                    except Exception as e:  # noqa: BLE001
+                        with err_lock:
+                            err_list.append(f"cid={cid}: {e}")
+                        writer.put(pos, f"\n【第 {pos + 1} 章解密失败：{e}】\n")
+                        continue
+                with stat_lock:
+                    counters["vip"] += 1
+                cname = plan[pos].get("chapterName", f"第{pos + 1}章")
+                tw = data.get("totalWords") or 0
+                n = len("".join(text.split()))
+                flag = ""
+                if tw and n < tw * 0.5:
+                    flag = f"！（字数偏少 {n}/{tw}）"
+                writer.put(pos, f"\n{cname}\n\n{text}\n")
+                _log(f"  [{writer.written}/{len(plan)}] {cname} "
+                     f"({n} 字, vip){flag}")
+
     writer.close()
 
     _log(f"完成：写入 {writer.written} 章（免费 {counters['free']} / VIP {counters['vip']}）"

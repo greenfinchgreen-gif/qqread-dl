@@ -15,7 +15,7 @@ main.py 原先只下免费章，遇到 free!=1 就停。VIP 版要下账号**有
 
 【本模块的职责】
   * 会话 Cookie 加载（session_cookies.json，多种格式兼容）
-  * 纯标准库 urllib 发请求（实测不需要 curl_cffi 的 TLS 指纹伪装）
+  * 纯标准库 http.client 发请求（每线程持久连接，实测不需要 curl_cffi 的 TLS 指纹伪装）
   * 拉 SSR 阅读页拿 fkp 密钥（全局固定，取一次缓存到磁盘）
   * 调 Node 跑 fock_unlock.js 做 Fock 解密
   * 判定「有权限 / 无权限」，无权限就停，绝不尝试绕过付费
@@ -28,11 +28,17 @@ main.py 原先只下免费章，遇到 free!=1 就停。VIP 版要下账号**有
 """
 from __future__ import annotations
 
+import base64
+import gzip
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -49,6 +55,7 @@ OUTPUT = os.path.join(HERE, "output")
 TMP_DIR = cfg.cache_dir("tmp")
 
 BASE = "https://book.qq.com"
+BASE_HOST = "book.qq.com"
 API = BASE + "/api"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36 Edg/146.0.0.0")
@@ -115,21 +122,154 @@ def load_cookies(path: str | None = None) -> dict:
 
 
 class Client:
-    """最小 HTTP 客户端：标准库 urllib + 会话 Cookie。"""
+    """最小 HTTP 客户端：标准库 + 会话 Cookie，连接复用。
+
+    每线程每 host 一条持久 HTTPS 连接，避免每章都重新 TCP+TLS 握手；
+    必须走出口代理的环境（如本沙箱）自动经 https_proxy 做 CONNECT 隧道，
+    代理带账号时按 URL 里的 userinfo 发 Proxy-Authorization（只进内存，不记日志）。
+    连接被服务端/代理掐断时自动重建一次再试。
+    """
 
     def __init__(self, cookies: dict | None = None) -> None:
         self.cookies = dict(cookies or {})
+        # 每线程每 host 一条持久连接，线程间不共享（见 _conn_for）
+        self._local = threading.local()
 
     def _headers(self, referer: str = "https://book.qq.com/") -> dict:
         h = {
             "User-Agent": UA,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9",
+            # 声明 gzip：服务端回压缩体（带 Content-Length）而非 chunked 明文，
+            # 某些出口代理传输 chunked 明文会中途截断（见 _decode_body 说明）。
+            "Accept-Encoding": "gzip",
             "Referer": referer,
         }
         if self.cookies:
             h["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
         return h
+
+    # ---- 持久连接（每线程每 host 一条） ----
+    @staticmethod
+    def _proxy_info() -> tuple[str, int, str | None] | None:
+        """读 https 代理配置（urllib 同款环境变量）。
+
+        返回 (代理 host, 端口, Proxy-Authorization 值或 None)。
+        """
+        for key in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            v = os.environ.get(key)
+            if not v:
+                continue
+            p = urllib.parse.urlparse(v)
+            if p.hostname:
+                auth = None
+                if p.username:
+                    raw = (f"{urllib.parse.unquote(p.username)}:"
+                           f"{urllib.parse.unquote(p.password or '')}")
+                    auth = "Basic " + base64.b64encode(
+                        raw.encode("utf-8")).decode("ascii")
+                return p.hostname, p.port or 8080, auth
+        return None
+
+    def _new_connection(self, host: str, port: int) -> http.client.HTTPSConnection:
+        """建一条到 host:port 的 HTTPS 连接；有代理时先 CONNECT 建隧道。"""
+        proxy = self._proxy_info()
+        if proxy is None:
+            return http.client.HTTPSConnection(host, port, timeout=TIMEOUT)
+        phost, pport, auth = proxy
+        sock = socket.create_connection((phost, pport), timeout=TIMEOUT)
+        try:
+            lines = [f"CONNECT {host}:{port} HTTP/1.1",
+                     f"Host: {host}:{port}"]
+            if auth:
+                lines.append(f"Proxy-Authorization: {auth}")
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("代理 CONNECT 未返回完整响应")
+                buf += chunk
+            status_line = buf.split(b"\r\n", 1)[0].decode("iso-8859-1", "replace")
+            parts = status_line.split()
+            if len(parts) < 2 or parts[1] != "200":
+                raise ConnectionError(f"代理 CONNECT 失败: {status_line}")
+            tls = ssl.create_default_context().wrap_socket(
+                sock, server_hostname=host)
+        except Exception:
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        conn = http.client.HTTPSConnection(host, port, timeout=TIMEOUT)
+        conn.sock = tls  # 隧道已建好，request() 会直接用这个 socket
+        return conn
+
+    def _conn_for(self, host: str, port: int) -> http.client.HTTPSConnection:
+        conns = getattr(self._local, "conns", None)
+        if conns is None:
+            conns = {}
+            self._local.conns = conns
+        conn = conns.get((host, port))
+        if conn is None:
+            conn = self._new_connection(host, port)
+            conns[(host, port)] = conn
+        return conn
+
+    def _drop_conn(self, host: str, port: int) -> None:
+        conns = getattr(self._local, "conns", None)
+        if not conns:
+            return
+        conn = conns.pop((host, port), None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _request(self, method: str, url: str,
+                 headers: dict) -> tuple[int, "http.client.HTTPMessage", bytes]:
+        """一次请求，走本线程的持久连接；连接已断时重建一次再试。
+
+        返回 (状态码, 响应头, 原始响应体)。
+        非 https 的 URL 沿用 urllib 老行为（代理仍由环境变量处理）。
+        """
+        p = urllib.parse.urlparse(url)
+        if p.scheme != "https":
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                return r.status, r.headers, r.read()
+        host = p.hostname or BASE_HOST
+        port = p.port or 443
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        last_err: Exception | None = None
+        for _ in range(2):  # 首次 + 断线重建后重试一次
+            conn = self._conn_for(host, port)
+            try:
+                conn.request(method, path, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.headers, resp.read()
+            except (http.client.HTTPException, ConnectionError,
+                    OSError, ssl.SSLError) as e:
+                last_err = e
+                self._drop_conn(host, port)
+        raise last_err  # type: ignore[misc]
+
+    @staticmethod
+    def _decode_body(headers, raw: bytes) -> bytes:
+        """解响应体；Content-Encoding 是 gzip 时用标准库解压。
+
+        背景：不声明 Accept-Encoding 时服务端回 chunked 明文，
+        经某些出口代理传输会被中途截断（IncompleteRead）；
+        声明 gzip 后响应是带 Content-Length 的压缩体，传输稳定。
+        服务端不支持 gzip 时照原样返回，业务逻辑不变。
+        """
+        if (headers.get("Content-Encoding") or "").lower() == "gzip":
+            return gzip.decompress(raw)
+        return raw
 
     def get_json(self, path: str, params: dict | None = None) -> dict:
         """GET /api/... 返回 body JSON；HTTP 非 200 或网络异常重试。"""
@@ -139,11 +279,10 @@ class Client:
         last: Exception | None = None
         for attempt in range(1, RETRIES + 1):
             try:
-                req = urllib.request.Request(url, headers=self._headers())
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                    body = r.read().decode("utf-8", "replace")
-                    if r.status != 200:
-                        raise RuntimeError(f"HTTP {r.status}")
+                status, headers, raw = self._request("GET", url, self._headers())
+                body = self._decode_body(headers, raw).decode("utf-8", "replace")
+                if status != 200:
+                    raise RuntimeError(f"HTTP {status}")
                 j = json.loads(body)
                 if not isinstance(j, dict) or "code" not in j:
                     raise RuntimeError(f"响应结构异常: {body[:160]}")
@@ -155,19 +294,29 @@ class Client:
         raise RuntimeError(f"请求失败 {path}: {last}")
 
     def get_text(self, url: str, referer: str = "https://book.qq.com/") -> str:
-        req = urllib.request.Request(url, headers={**self._headers(referer),
-                                                   "Accept": "text/html,*/*"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            return r.read().decode("utf-8", "replace")
+        headers = {**self._headers(referer), "Accept": "text/html,*/*"}
+        last: Exception | None = None
+        for attempt in range(1, RETRIES + 1):
+            try:
+                status, resp_headers, raw = self._request("GET", url, headers)
+                if status != 200:
+                    raise RuntimeError(f"HTTP {status}")
+                return self._decode_body(resp_headers, raw).decode("utf-8", "replace")
+            except Exception as e:  # noqa: BLE001
+                last = e
+                if attempt < RETRIES:
+                    time.sleep(RETRY_WAIT * attempt)
+        raise RuntimeError(f"请求失败 {url}: {last}")
 
     def get_bytes(self, url: str, referer: str = "https://book.qq.com/") -> bytes:
         """下载二进制资源（字体等）。fixedFont 不走 /api，是独立 CDN。"""
-        req = urllib.request.Request(url, headers={**self._headers(referer),
-                                                   "Accept": "*/*"})
+        headers = {**self._headers(referer), "Accept": "*/*"}
         for attempt in range(1, RETRIES + 1):
             try:
-                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                    return r.read()
+                status, resp_headers, raw = self._request("GET", url, headers)
+                if status != 200:
+                    raise RuntimeError(f"HTTP {status}")
+                return self._decode_body(resp_headers, raw)
             except Exception:  # noqa: BLE001
                 if attempt >= RETRIES:
                     raise
