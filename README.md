@@ -183,7 +183,7 @@ flowchart TD
 | `lib/fock_worker.js` | Fock 常驻 worker（NDJSON 长连接、内存加载 patched glue；`FockWorkerPool` 并发） |
 | `lib/fock_glue.js` | Fock 内核（wasm2js 产物，**不可重建，必须随仓库分发**） |
 | `tests/` | 离线/联网测试套件（`run_all.py` 一键入口；`test_font_opt.py` 为性能优化回归） |
-| `docs/` · `deliverables/` | 接口文档、交接对齐；测试报告、GUI 说明、VIP 结果、书架书单、性能优化报告 |
+| `docs/` · `deliverables/` | 接口文档、交接对齐；测试报告、GUI 说明、VIP 结果、性能优化报告（真实书架书单含个人数据，不入库，仅本机生成于 `output/书架书单.json`） |
 | `*.bat` | Windows 一键脚本，见[第八节](#八环境与故障排查) |
 
 分层原则：**协议层不知道字体，字体层不知道网络，配置层不打印任何密钥值。**
