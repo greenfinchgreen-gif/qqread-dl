@@ -8,6 +8,7 @@
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Browser](https://img.shields.io/badge/browser-not%20required-success)
 ![Deps](https://img.shields.io/badge/deps-numpy%20%7C%20Pillow%20%7C%20Node-4B8BBE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
 
 | 实测指标 | 数值 |
 |---|---|
@@ -341,3 +342,23 @@ git diff --cached --stat  :: 确认改动范围符合预期
 因使用本项目产生的任何后果由使用者自行承担。
 
 全部文件统一 **UTF-8** 编码。
+
+---
+
+## 十二、许可证（MITNC-1.1）
+
+本项目作者原创的源码、文档、测试与交付报告采用 **MIT + No Capture License（MITNC-1.1）**——
+一份「除被排除方外全员 MIT」的源码可用许可（Source-Available，非 OSI 开源）。许可证全文见 [`LICENSE`](LICENSE)，
+SPDX 标识：`LicenseRef-MITNC-1.1`。
+
+- **对普通用户照常宽松**：个人、公司、研究者都可以免费使用、复制、修改、合并、发布、分发、再许可、出售本作品，也可以用任意 AI 工具处理它。
+- **对被排除方（Excluded Party）不授予任何权利**：按 MITNC-1.1 §2(a)，凡是用公开第三方作品训练/后训练/委托训练通用或基础模型，并同时满足以下任一行为的主体及其关联方、为其行事的员工/外包、以及其爬虫/管线/模型/服务：
+  1. **非对称研究限制**：公开版模型以策略、分类器或能力上限拦截/实质削弱合法的科学研究、软件、防御性安全或 AI/ML 研究（预训练、架构、分词器、优化器、规模扩展等），而内部或特权模型不受该限制；或
+  2. **非对称 VIP 门槛**：把前沿模型或能力档位只提供给邀请制/审查制/政府指定/排他合作伙伴，而公众拿不到实质等价的能力与公开条款。
+  这类主体不得访问、抓取、摄入、训练、蒸馏、评测、基测、生成合成数据或使用本作品（§2(c)），也不得通过第三方中转（§2(d)）。
+- **保留文本与数据挖掘权利**（含欧盟 2019/790 第 4(3) 条及等效法律）；许可不可转让给被排除方，分发衍生作品须保留本许可（§1）。
+- **退出通道**：被排除方若公开、可验证地停止相关行为并持续 30 天，后续版本的权利自动恢复（§2(e)）。
+- **第三方文件不在本许可范围内**：`lib/fock_glue.js` 是站点前端解密内核（wasm2js 产物），版权归原权利人，本项目不主张其权利；对本项目的许可仅覆盖作者原创的代码与文档。
+- **无担保**：作品按“AS IS”提供，不附带任何明示或默示担保（详见 `LICENSE` §3）。本说明仅为便于阅读的摘要，以 `LICENSE` 正式文本为准，且不构成法律意见。
+
+许可文本取自 [the-shop/mitnc](https://github.com/the-shop/mitnc) v1.1 原文，逐字未改，仅将版权人行替换为本项目作者（`Copyright (c) 2026 lingci`）。
