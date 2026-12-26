@@ -39,6 +39,22 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+
+def is_frozen() -> bool:
+    """是否为 PyInstaller 打出的可执行文件（冻结环境）。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_dir() -> str:
+    """可写的运行期根目录：冻结 exe = exe 所在目录；源码运行 = 项目目录。
+
+    便携版 exe 的 _MEIPASS 解压目录退出即删，不能把 output/ 与 cache/ 写进去；
+    放 exe 同目录可实现「绿色便携」（exe 挪到哪，缓存/下载就跟到哪）。
+    """
+    if is_frozen():
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return HERE
+
 # ---------------- 环境变量名 ----------------
 ENV_COOKIE = "QQREAD_COOKIE"
 ENV_CRED_FILE = "QQREAD_CREDENTIALS"
@@ -365,14 +381,30 @@ def cache_dir(*parts: str) -> str:
     既不该写进系统目录，也不该混进随仓库分发的源码目录。
     本函数负责按需创建并保证可用（不可写时退回系统临时目录）。
     """
-    d = os.path.join(HERE, "cache", *parts)
-    try:
-        os.makedirs(d, exist_ok=True)
-    except Exception as e:  # noqa: BLE001
-        _log(f"  [配置] 缓存目录创建失败，退回系统临时目录: {e}")
-        import tempfile
-        d = os.path.join(tempfile.gettempdir(), "qqread_cache", *parts)
-        os.makedirs(d, exist_ok=True)
+    candidates = []
+    if is_frozen():
+        # 便携 exe：优先 exe 同目录 cache/（绿色）；exe 在只读位置时退 %LOCALAPPDATA%\qqread-dl\cache
+        candidates.append(os.path.join(app_dir(), "cache"))
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        candidates.append(os.path.join(local, "qqread-dl", "cache"))
+    candidates.append(os.path.join(HERE, "cache"))
+    last_err = None
+    for base in candidates:
+        d = os.path.join(base, *parts)
+        try:
+            os.makedirs(d, exist_ok=True)
+            probe = os.path.join(d, ".write_probe")
+            with open(probe, "w") as f:
+                f.write("ok")
+            os.remove(probe)
+            return d
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+    _log(f"  [配置] 缓存目录创建失败，退回系统临时目录: {last_err}")
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "qqread_cache", *parts)
+    os.makedirs(d, exist_ok=True)
     return d
 
 

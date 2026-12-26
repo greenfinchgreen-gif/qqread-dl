@@ -56,6 +56,11 @@ QQ 阅读的网页端有两个不寻常的设计，让常规爬虫方案全部�
 GUI运行.bat       :: 图形界面（账号/书架/搜索/逐章预检/下载）
 ```
 
+**不想装环境？直接下便携版 exe**：[Releases](https://github.com/greenfinchgreen-gif/qqread-dl/releases/latest)
+里的 `qqread-dl.exe` 是单文件窗口程序——内置 Python / tkinter / numpy / Pillow / Node / Playwright 驱动，
+Windows 10/11 64 位双击即用（扫码登录用系统自带 Edge）。首次运行会在 exe 同目录建 `cache/`（自动构建字形索引，需几分钟）
+与 `output/`（下载结果），不写注册表、不装全局依赖。自己重新打包：`python build_exe.py`（spec 见 `qqread-dl.spec`）。
+
 按提示输入关键词 → 选择序号 → 等待完成。产物在 `output/`：
 `搜索结果.json` 和 `<书名>.txt`。
 
@@ -186,6 +191,7 @@ flowchart TD
 | `tests/` | 离线/联网测试套件（`run_all.py` 一键入口；`test_font_opt.py` 为性能优化回归） |
 | `docs/` · `deliverables/` | 接口文档、交接对齐；测试报告、GUI 说明、VIP 结果、性能优化报告（真实书架书单含个人数据，不入库，仅本机生成于 `output/书架书单.json`） |
 | `*.bat` | Windows 一键脚本，见[第八节](#八环境与故障排查) |
+| `build_exe.py` / `qqread-dl.spec` | PyInstaller 单文件 exe 构建脚本与配置（`dist/qqread-dl.exe` 发布到 Releases） |
 
 分层原则：**协议层不知道字体，字体层不知道网络，配置层不打印任何密钥值。**
 三层都可以单独 import 自检，互不牵连。

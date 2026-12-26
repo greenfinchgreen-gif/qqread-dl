@@ -57,7 +57,8 @@ FREE_CORPUS_MAX = 60       # 最多抓多少免费章当语言模型语料
 # ------------------------------------------
 
 ROOT = HERE
-OUT_DIR = os.path.join(ROOT, "output")
+# 输出目录放在可写根目录（源码运行=项目目录；冻结 exe=exe 所在目录，输出不随临时解压目录丢失）
+OUT_DIR = os.path.join(cfg.app_dir(), "output")
 SEARCH_JSON = os.path.join(OUT_DIR, "搜索结果.json")
 CORPUS_LIVE = os.path.join(cfg.cache_dir(), "_corpus_live.txt")
 

@@ -431,6 +431,13 @@ def find_node() -> str:
             return w
         _log(f"  [Node] 环境变量 NODE_EXE 指向的路径不可用：{env_node}")
 
+    # 冻结构建（便携 exe）：优先用随包内置的 node（目标机器无需安装 Node.js）。
+    # 源码运行时这些路径不存在，自动跳过。
+    for cand in (os.path.join(HERE, "bin", "node.exe"),
+                 os.path.join(HERE, "playwright", "driver", "node.exe")):
+        if os.path.exists(cand):
+            return cand
+
     w = which("node") or which("node.exe")
     if w:
         return w

@@ -38,7 +38,7 @@ sys.path.insert(0, HERE)
 import qqread_config as cfg   # noqa: E402,F401  凭据/缓存隔离层
 import qqread_vip as vip      # noqa: E402
 
-OUT_DIR = os.path.join(HERE, "output")
+OUT_DIR = os.path.join(cfg.app_dir(), "output")
 
 PRECHECK_WORKERS = 5      # 与下载并发数一致
 PRECHECK_SLEEP = 0.05     # 单章错峰基数（秒）；比下载阶段轻，预检只读元数据

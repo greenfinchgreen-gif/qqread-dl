@@ -1145,7 +1145,8 @@ class App:
 
     def start_login(self) -> None:
         d = self.login
-        if not os.path.exists(LOGIN_SCRIPT):
+        frozen = bool(getattr(sys, "frozen", False))
+        if not frozen and not os.path.exists(LOGIN_SCRIPT):
             from tkinter import messagebox
             messagebox.showerror("错误", f"找不到登录器脚本：\n{LOGIN_SCRIPT}", parent=self.root)
             return
@@ -1175,9 +1176,13 @@ class App:
         }
         if hasattr(subprocess, "CREATE_NO_WINDOW"):
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
-        exe = _login_interpreter()
+        if frozen:
+            # 冻结 exe：没有独立的 qq_login_win.py，用自身入口 --login-win 拉起登录子进程
+            cmd = [sys.executable, "--login-win", "--timeout", str(LOGIN_TIMEOUT)]
+        else:
+            cmd = [_login_interpreter(), LOGIN_SCRIPT, "--timeout", str(LOGIN_TIMEOUT)]
         try:
-            proc = subprocess.Popen([exe, LOGIN_SCRIPT, "--timeout", str(LOGIN_TIMEOUT)], **kwargs)
+            proc = subprocess.Popen(cmd, **kwargs)
         except Exception as e:  # noqa: BLE001
             d["active"] = False
             self._login_set_ui("error", f"启动登录器失败：{e}")
@@ -1460,10 +1465,128 @@ def _win_alive(win) -> bool:
 
 # ---------------------------------------------------------------- 入口
 
+
+def _ensure_stdio() -> None:
+    """窗口化 exe（PyInstaller --windowed）没有控制台：sys.stdout/stderr 为 None，print 会抛异常。
+    把二者重定向到 cache/logs/app.log，既避免崩溃也便于排查问题；源码模式有终端，不做改动。"""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    f = None
+    try:
+        log_dir = os.path.join(CACHE_DIR, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        f = open(os.path.join(log_dir, "app.log"), "a", encoding="utf-8", buffering=1)
+    except Exception:  # noqa: BLE001
+        try:
+            f = open(os.devnull, "w")
+        except Exception:  # noqa: BLE001
+            return
+    if sys.stdout is None:
+        sys.stdout = f
+    if sys.stderr is None:
+        sys.stderr = f
+
+
+def _run_selftest(out_path: str) -> int:
+    """冻结构建自检（`qqread-dl.exe --selftest [输出 json 路径]`）：逐项检查运行环境并写 JSON。"""
+    import platform
+    res: dict = {"ok": False, "checks": {}}
+    def chk(name, fn):
+        try:
+            res["checks"][name] = {"ok": True, "detail": fn()}
+        except Exception as e:  # noqa: BLE001
+            res["checks"][name] = {"ok": False, "detail": f"{type(e).__name__}: {e}"}
+
+    chk("python", lambda: sys.version.split()[0])
+    chk("frozen", lambda: bool(getattr(sys, "frozen", False)))
+    chk("executable", lambda: sys.executable)
+    chk("meipass", lambda: getattr(sys, "_MEIPASS", ""))
+    chk("here", lambda: HERE)
+    chk("cache_dir", lambda: CACHE_DIR)
+    chk("output_dir", lambda: core.OUT_DIR)
+    chk("ref_font", lambda: __import__("qqread_font").REF_FONT)
+    chk("tkinter", lambda: __import__("tkinter").TkVersion)
+
+    def _node():
+        node = vip.find_node()
+        import subprocess as sp
+        r = sp.run([node, "-v"], capture_output=True, text=True, timeout=15)
+        return f"{node} -> {r.stdout.strip()}"
+    chk("node", _node)
+
+    def _fock_syntax():
+        import subprocess as sp
+        node = vip.find_node()
+        path = os.path.join(HERE, "lib", "fock_worker.js")
+        r = sp.run([node, "--check", path], capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            raise RuntimeError(f"rc={r.returncode} exists={os.path.exists(path)} path={path} "
+                               f"out={r.stdout[:120]!r} err={r.stderr[:120]!r}")
+        return "fock_worker.js syntax OK"
+    chk("fock_worker_js", _fock_syntax)
+
+    def _playwright():
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            b = p.chromium.launch(channel="msedge", headless=True)
+            pg = b.new_page()
+            pg.goto("data:text/html,<title>pw-ok</title>", wait_until="domcontentloaded", timeout=30000)
+            title = pg.title()
+            b.close()
+        if title != "pw-ok":
+            raise RuntimeError(f"unexpected title: {title!r}")
+        return "playwright + Edge headless OK"
+    chk("playwright_edge", _playwright)
+
+    def _fock_real():
+        # 仅当本机有基准 fixture（%TEMP%\\qqread_prof\\chapters.pkl）时做一次真实解锁：
+        # 验证「内置 node + fock_worker.js + fock_glue.js」整条 VIP 解密链路在冻结环境可用
+        import pickle
+        import tempfile
+        fx = os.path.join(tempfile.gettempdir(), "qqread_prof", "chapters.pkl")
+        if not os.path.exists(fx):
+            return "fixture absent, skipped"
+        with open(fx, "rb") as f:
+            D = pickle.load(f)
+        it = D["items"][0]
+        un = vip.FockUnlocker(D["fkp"])
+        try:
+            html = un.unlock(it["content"], it["cid"])
+        finally:
+            un.close()
+        if len(html) < 1000:
+            raise RuntimeError(f"unlock 返回过短: {len(html)}")
+        return f"real Fock unlock OK (html_len={len(html)})"
+    chk("fock_unlock_real", _fock_real)
+
+    res["ok"] = all(v["ok"] for v in res["checks"].values())
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(res, f, ensure_ascii=False, indent=2)
+    except Exception as e:  # noqa: BLE001
+        print(f"selftest 写结果失败: {e}")
+    try:
+        print("SELFTEST", "OK" if res["ok"] else "FAILED", json.dumps({k: v["ok"] for k, v in res["checks"].items()}))
+    except Exception:  # noqa: BLE001
+        pass
+    return 0 if res["ok"] else 1
+
+
 def main(argv=None) -> int:
     import tkinter as tk
 
     args = list(sys.argv[1:] if argv is None else argv)
+    _ensure_stdio()
+    if "--login-win" in args:
+        # 冻结 exe 的登录子进程入口：qqread-dl.exe --login-win --timeout N → 运行扫码登录器
+        import qq_login_win
+        return qq_login_win.main([a for a in args if a != "--login-win"])
+    if "--selftest" in args:
+        i = args.index("--selftest")
+        out_p = args[i + 1] if i + 1 < len(args) and not args[i + 1].startswith("--") \
+            else os.path.join(CACHE_DIR, "selftest.json")
+        return _run_selftest(out_p)
     smoke = "--smoke" in args
     _clear_proxy_env()
     try:
