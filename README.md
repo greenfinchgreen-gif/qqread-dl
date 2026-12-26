@@ -51,7 +51,8 @@ QQ 阅读的网页端有两个不寻常的设计，让常规爬虫方案全部�
 
 ```bat
 安装依赖.bat      :: 只需一次，装 numpy / Pillow 并检测 Node
-一键运行.bat      :: 主入口
+一键运行.bat      :: 命令行主入口（交互输入关键词）
+GUI运行.bat       :: 图形界面（账号/书架/搜索/逐章预检/下载）
 ```
 
 按提示输入关键词 → 选择序号 → 等待完成。产物在 `output/`：
@@ -123,9 +124,11 @@ flowchart TD
 | 搜索 | 3 键 × 10 条，写入 `output/搜索结果.json` |
 | 免费章（匿名，无会员） | 前 21 章，顺序完整、无乱码 |
 | 会员有效期内 | 免费章 + 付费章（Fock + 字体还原）连续下载 |
-| 单章耗时 | 免费章 ~0.2 s；付费章 1–3 s |
+| 单章耗时 | 免费章 ~0.2 s；付费章 1–3 s（优化后 30 章实测：冷缓存 ~1.0–1.7 s/章，热缓存 0.04 s/章） |
 | 字形还原准确率 | 97.6%–98.2%（203 字官方试读明文为基准） |
 | 字形索引构建 | 6763 字，矩阵化后提速约 18 倍 |
+| 30 个 VIP 章解密阶段（2026-12 优化，离线重放） | 解锁 3.78 → 0.21 s；字体还原冷缓存 68.5 → 29.5 s（热缓存 1.18 s）；文本与基线逐字一致 |
+| 单章 Fock 解锁回退路径 | 3.47 s → 7 ms（常驻 worker 池） |
 
 残余错字基本都是**形近字**（几/儿、犬/大、绐/给）——单字骨架层面几乎完全一致，
 几何方法无法区分，只能靠语料兜底。这是当前方案的固有上限，不是 bug。
@@ -174,8 +177,13 @@ flowchart TD
 | `qqread_vip.py` | 协议层：会话 Cookie、HTTP 请求、fkp 密钥、调 Node 解密、**权限判定** |
 | `qqread_font.py` | 字体层：TTF 解析、CSS 规则、字形识别、语言模型纠错 |
 | `qqread_config.py` | 配置层：凭据隔离加载、脱敏日志、缓存目录 |
-| `fock_unlock.js` | Fock 解密器（Node CLI） |
+| `qq_gui.py` / `GUI运行.bat` | tkinter 桌面界面：账号状态、微信扫码登录、我的书架、搜索、逐章预检、下载 |
+| `qq_login_win.py` / `qq_login_manual.py` | Windows 登录辅助：Playwright + 本机 Edge（扫码单窗口 / 手动登录 + CDP 监听 Cookie） |
+| `fock_unlock.js` | Fock 解密器（Node CLI，一次性进程，作为回退路径保留） |
+| `lib/fock_worker.js` | Fock 常驻 worker（NDJSON 长连接、内存加载 patched glue；`FockWorkerPool` 并发） |
 | `lib/fock_glue.js` | Fock 内核（wasm2js 产物，**不可重建，必须随仓库分发**） |
+| `tests/` | 离线/联网测试套件（`run_all.py` 一键入口；`test_font_opt.py` 为性能优化回归） |
+| `docs/` · `deliverables/` | 接口文档、交接对齐；测试报告、GUI 说明、VIP 结果、书架书单、性能优化报告 |
 | `*.bat` | Windows 一键脚本，见[第八节](#八环境与故障排查) |
 
 分层原则：**协议层不知道字体，字体层不知道网络，配置层不打印任何密钥值。**
@@ -273,8 +281,9 @@ python qqread_precheck.py --search 剑来 --limit 50   :: 按关键词取第一�
 诚实列出，也是后续可改进的方向：
 
 - **形近字**：几何方法无法区分骨架一致的形近字，准确率停在 97.6%–98.2%，剩余误差靠语料兜底。
-- **无法跨章缓存字体映射**：两套 TTF 每章重新生成（连 URL 版本号都变），限制了增量优化空间。
-- **付费章慢一个数量级**：需额外跑 Node 解密 + 字形识别（1–3 s vs 0.2 s）。
+- **跨章缓存只覆盖 fixedFont**：fixedFont 池固定（30 章里只有 10 个文件 md5，跨章命中 39%，落盘 `cache/glyph_cache_v1.pkl`）；
+  randomFont 每章不同，只能逐章现算。冷缓存单章仍有两次 6763×6400 GEMM，纯 Python/numpy 下是主要下限（详见 `deliverables/性能优化报告.md`）。
+- **付费章仍慢于免费章**：需 Node 解密 + 字形识别（冷缓存 ~1–1.7 s/章 vs 免费章 0.2 s；热缓存 0.04 s/章）。
 - **强依赖 Node 运行时**：付费章路径必须装 Node，免费章不需要。
 - **一键脚本只覆盖 Windows**：代码本身跨平台，Linux/macOS 需手敲命令。
 - **只适配单一站点**：接口一旦变更需重新逆向，没有抽象成通用框架。
@@ -301,6 +310,26 @@ git diff --cached --stat  :: 确认改动范围符合预期
 
 密钥处理原则：不明文写死在代码里 · 支持完全不落盘 · 日志脱敏只留前 4 位 ·
 项目内零凭据 · 失效即更新、历史凭据不入库备份。
+
+---
+
+## 附：2026-12-26 新增与优化摘要
+
+- **图形界面**：`qq_gui.py`（双击 `GUI运行.bat`）——账号状态、微信扫码登录对话框（显示二维码）、我的书架、
+  关键词搜索、逐章预检、下载、日志与进度；网络/IO 全部在后台线程，日志经队列回 UI。
+- **登录辅助**：`qq_login_win.py`（Playwright + 本机 Edge，单窗口放大二维码，扫码后自动抓 Cookie 写入
+  `%USERPROFILE%\.qqread\credentials.json`）；`qq_login_manual.py`（独立 Edge 手动登录 + CDP 监听 Cookie，任意登录方式均可）。
+- **逐章预检**：`qqread_precheck.py` 对目录逐章调 `book/read`，区分 `free / vip / denied / error`，
+  写 `output/<书名>_预检.json`；`download_book` 先预检、只抓可抓章、无权限章不写正文。
+- **解密性能**：`lib/fock_worker.js` 常驻 worker 池（去掉每批 2.5 s + 0.6 s 固定等待，单章解锁 3.5 s → 7 ms）；
+  字体层 `getmask2` 快路径渲染、float32 距离变换、`BytesIO` 内存字体（零临时文件）、跨章字形缓存、
+  `topk_batch` 预分配缓冲 + 镜像复用 DT + 向量化 top-k。实测与细节见 `deliverables/性能优化报告.md`。
+- **修正**：`SITE_COOKIE_FIELDS` 补齐 `ywguid/ywkey/ywopenid/openid`（否则书架/已购章接口 `-4`）；
+  `fetch_fkp()` 每次从 SSR 页现取 `fuid` 并写回 Cookie（密文按 `fuid` 加密；否则 Fock 解锁 `code=-2`）。
+- **测试**：`tests/` 共 72+ 项（匿名基线、权限矩阵、mock 下载、真实书架/已购章、VIP 会员章、字体优化回归），
+  入口 `python -X utf8 tests\run_all.py`；产物在 `tests/_out/`（已 gitignore）。
+- 已知待办：`chapter_rights` 两处边界判定洞（`authStatus=1, encrypt=false` 判 denied；
+  `chapterVipFlag=0/None, authStatus=0, encrypt=false` 判 free 可能写入 203 字试读），详见 `deliverables/测试报告.md` 的 P1/P2。
 
 ---
 
