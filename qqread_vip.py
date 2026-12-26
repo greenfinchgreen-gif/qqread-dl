@@ -28,11 +28,13 @@ main.py 原先只下免费章，遇到 free!=1 就停。VIP 版要下账号**有
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import gzip
 import http.client
 import json
 import os
+import queue
 import re
 import socket
 import ssl
@@ -43,6 +45,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -66,6 +69,9 @@ FOCK_GLUE = os.path.join(HERE, "lib", "fock_glue.js")
 FOCK_JS = os.path.join(HERE, "fock_unlock.js")
 # 批量模式复用同一个脚本（见 fock_unlock.js 的 inp.items 分支），不需要第二个文件
 FOCK_JS_BATCH = FOCK_JS
+# 常驻 worker（NDJSON 长连接）：内存加载 patched glue、无 2.5s+0.6s 固定 sleep，
+# 单章 ~7ms（旧 subprocess 方式 ~3.5s/章、批量 30 章 3.8s）。缺失时自动回退旧模式。
+FOCK_WORKER = os.path.join(HERE, "lib", "fock_worker.js")
 
 TIMEOUT = 30
 RETRIES = 3
@@ -359,32 +365,42 @@ class Client:
 
 
 def fetch_fkp(client: Client, bid: str, cid: int = 1) -> dict:
-    """从 SSR 阅读页抓 fkConfig（fuid + fkp 密钥 + 时间戳）。
+    """从 SSR 阅读页现取 fkConfig（fuid + fkp 密钥 + 时间戳），并写回客户端 Cookie。
 
-    实测该密钥全局固定（跨 cid 完全一致），所以整个下载过程只需取一次。
     返回 {"fuid": str, "key": str, "ts": int}。
+
+    2026-12-26 实测（真实登录账号的已购章解密）：
+    * 网页版阅读器 JS 的 initFock 逻辑是：
+        fuid = cookie.fuid || (setCookie("fuid", fkConfig.fuid, session, "/", ".qq.com"), fuid)
+        Fock.setupUserKey(fuid); eval(atob(fkConfig.fkp))
+      即 **fuid 必须作为 Cookie 随 /api/book/read 一起发送**，服务端按它给密文加密。
+      不带这个 fuid 去 read，Fock 解锁返回 code=-2（unlock code=-2）。
+      之前这里只把 fkp 存缓存、没把 fuid 灌回 client.cookies —— 登录 Cookie 里又
+      没有 fuid，于是所有 VIP 章都会解出 -2。
+    * 每次 SSR 响应的 fkConfig.fuid 与 fkp 密钥都会变化（并非"全局固定"），
+      所以不能直接复用旧缓存；每次建解密流水线都重新取一次 SSR 页（每本书 1 次），
+      现取现用，并覆盖保存缓存文件。
 
     缓存写到项目外的凭据目录（%USERPROFILE%\\.qqread\\fkp_cache.json 等），
     绝不落在项目里 —— 否则密钥会随 git 提交泄漏。
     """
-    cached = cfg.load_fkp_cache()
-    if cached:
-        return cached
-
     url = f"{BASE}/book-read/{bid}/{cid}/"
     html = client.get_text(url)
     m = re.search(r'fkp\s*:\s*"([A-Za-z0-9+/=]+)"', html)
     if not m:
         raise RuntimeError("SSR 页面里没找到 fkp 密钥（可能需要登录态）")
-    import base64
     decoded = base64.b64decode(m.group(1)).decode("utf-8", "replace")
     # 形如：window.onkeyfocus("3W/1i...", 1642763424)
     mm = re.search(r'onkeyfocus\(\s*"([^"]+)"\s*,\s*(\d+)\s*\)', decoded)
     if not mm:
         raise RuntimeError(f"fkp 内容无法解析: {decoded[:120]}")
     fuid_m = re.search(r'fuid\s*:\s*"([^"]+)"', html)
-    out = {"fuid": fuid_m.group(1) if fuid_m else client.cookies.get("fuid", ""),
-           "key": mm.group(1), "ts": int(mm.group(2))}
+    fuid = fuid_m.group(1) if fuid_m else client.cookies.get("fuid", "")
+    if not fuid:
+        raise RuntimeError("SSR 页面 fkConfig 里没有 fuid，且 Cookie 里也没有 fuid")
+    out = {"fuid": fuid, "key": mm.group(1), "ts": int(mm.group(2))}
+    # 关键：把 fuid 写回客户端 Cookie，后续 /api/book/read 才会带着它（密文按 fuid 加密）
+    client.cookies["fuid"] = out["fuid"]
     cfg.save_fkp_cache(out)
     # 密钥本身绝不进日志，只记录长度与时间戳
     _log(f"  [fkp] 已取得密钥（fuid={cfg.mask(out['fuid'])} "
@@ -442,19 +458,259 @@ def find_node() -> str:
         "  已装但找不到时，设置环境变量 NODE_EXE 指向 node.exe")
 
 
+class _FockWorkerDead(RuntimeError):
+    """常驻 worker 进程失联/崩溃（可换一个 worker 重试）。"""
+
+
+class _FockWorker:
+    """一个常驻 Node worker 的 Python 句柄（NDJSON 长连接，见 lib/fock_worker.js）。
+
+    协议：每次请求写一行 JSON、读一行 JSON（响应里有 id 与之对应）。
+    读由后台线程完成：请求线程只等 Condition，可设超时；管道读写本身受 self._lock 保护。
+    """
+
+    def __init__(self, node: str, worker_js: str, glue_js: str, fkp: dict,
+                 init_timeout: float = 30.0) -> None:
+        self.proc = subprocess.Popen(
+            [node, "--no-warnings", worker_js, glue_js],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # GUI 下不弹黑框
+        )
+        self._id = 0
+        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._replies: dict[int, dict] = {}
+        self._dead = False
+        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader.start()
+        # init：setupUserKey + onkeyfocus 在 worker 内连发（glue 内部有就绪队列，无需 sleep）
+        r = self._call({"op": "init", "fuid": fkp["fuid"], "key": fkp["key"],
+                        "ts": int(fkp["ts"])}, timeout=init_timeout)
+        if not r.get("ok"):
+            self.close()
+            raise RuntimeError(f"Fock worker init 失败: {r.get('error')}")
+
+    def _read_loop(self) -> None:
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                rid = msg.get("id")
+                with self._cond:
+                    self._replies[rid] = msg
+                    self._cond.notify_all()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            with self._cond:
+                self._dead = True
+                self._cond.notify_all()
+
+    def _call(self, req: dict, timeout: float = 60.0) -> dict:
+        with self._lock:
+            self._id += 1
+            rid = self._id
+            req["id"] = rid
+            try:
+                self.proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                self.proc.stdin.flush()
+            except Exception as e:  # noqa: BLE001
+                raise _FockWorkerDead(f"worker 写入失败: {e}") from e
+            deadline = time.time() + timeout
+            with self._cond:
+                while rid not in self._replies:
+                    if self._dead:
+                        raise _FockWorkerDead("worker 进程已退出")
+                    remain = deadline - time.time()
+                    if remain <= 0:
+                        raise _FockWorkerDead(f"worker 响应超时（{timeout}s）")
+                    self._cond.wait(min(remain, 0.5))
+                return self._replies.pop(rid)
+
+    def unlock(self, cid, content_b64: str, timeout: float = 120.0) -> str:
+        r = self._call({"op": "unlock", "cid": str(cid), "content": content_b64}, timeout=timeout)
+        if not r.get("ok"):
+            raise RuntimeError(f"Fock 解密失败: {r.get('error')}")
+        return r.get("text") or ""
+
+    def close(self) -> None:
+        try:
+            self.proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class FockWorkerPool:
+    """N 个常驻 Node worker 的对象池：并发调用按空闲队列分发（一个 worker 同时只处理一个请求）。"""
+
+    def __init__(self, fkp: dict, size: int, node: str | None = None,
+                 worker_js: str | None = None, glue_js: str | None = None) -> None:
+        self._fkp = {"fuid": fkp["fuid"], "key": fkp["key"], "ts": int(fkp["ts"])}
+        self._node = node or find_node()
+        self._worker_js = worker_js or FOCK_WORKER
+        self._glue = glue_js or FOCK_GLUE
+        self._lock = threading.Lock()
+        self._workers: list[_FockWorker] = []
+        self._idle: queue.Queue = queue.Queue()
+        size = max(1, int(size))
+        # 并行拉起所有 worker：每个 init 含 node 启动 + 内存编译 191KB glue（约 0.1–0.2s）
+        try:
+            with ThreadPoolExecutor(max_workers=size) as ex:
+                ws = list(ex.map(lambda _: self._spawn(), range(size)))
+        except Exception:
+            for w in self._workers:
+                w.close()
+            raise
+        for w in ws:
+            self._workers.append(w)
+            self._idle.put(w)
+        # 进程退出兜底：若调用方忘了 close()，atexit 也会结束这些 node 子进程
+        atexit.register(self.close)
+
+    def _spawn(self) -> _FockWorker:
+        return _FockWorker(self._node, self._worker_js, self._glue, self._fkp)
+
+    def unlock(self, cid, content_b64: str, timeout: float = 120.0) -> str:
+        w = self._idle.get()
+        try:
+            txt = w.unlock(cid, content_b64, timeout=timeout)
+        except _FockWorkerDead:
+            # worker 死了：关掉它并尝试补一个新的（补不上就减员），异常抛给上层回退旧模式
+            try:
+                w.close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                nw = self._spawn()
+                with self._lock:
+                    self._workers.append(nw)
+                self._idle.put(nw)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        except Exception:
+            self._idle.put(w)
+            raise
+        else:
+            self._idle.put(w)
+            return txt
+
+    def unlock_many(self, jobs: list[tuple], timeout: float = 300.0) -> dict:
+        """并发解密多章：jobs=[(id, cid, content_b64), ...] → {id: html}（失败章不出现）。"""
+        out: dict = {}
+
+        def one(job):
+            j, cid, content = job
+            try:
+                return j, self.unlock(cid, content, timeout=min(timeout, 120.0))
+            except Exception:  # noqa: BLE001
+                return j, None
+
+        n_workers = max(1, len(self._workers))
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            for j, txt in ex.map(one, jobs):
+                if txt:
+                    out[j] = txt
+        return out
+
+    def close(self) -> None:
+        try:
+            atexit.unregister(self.close)
+        except Exception:  # noqa: BLE001
+            pass
+        with self._lock:
+            ws, self._workers = self._workers, []
+        for w in ws:
+            w.close()
+
+
 class FockUnlocker:
     """调 Node 侧 fock_unlock.js 做 Fock 解密（进程级缓存密钥与胶水文件）。"""
 
-    def __init__(self, fkp: dict) -> None:
+    def __init__(self, fkp: dict, workers: int = 0) -> None:
         self.fuid = fkp["fuid"]
         self.key = fkp["key"]
         self.ts = int(fkp["ts"])
         self.node = find_node()
         if not os.path.exists(FOCK_GLUE):
             raise RuntimeError(f"缺少 Fock 胶水文件: {FOCK_GLUE}")
+        self._fkp = {"fuid": self.fuid, "key": self.key, "ts": self.ts}
+        # 常驻 worker 池：首次 unlock 时懒启动（没有 VIP 章的免费书不会多起 node 进程）
+        self._pool: FockWorkerPool | None = None
+        self._pool_failed = False
+        self._pool_lock = threading.Lock()
+        n = int(workers or os.environ.get("QQREAD_FOCK_WORKERS", "0") or 0)
+        if n <= 0:
+            n = max(1, min(4, (os.cpu_count() or 4) // 4))   # 20 逻辑核 → 4 个 worker
+        self.pool_size = n
+
+    # ---- 常驻 worker 池管理 ----
+    def _get_pool(self) -> "FockWorkerPool | None":
+        if self._pool is not None or self._pool_failed:
+            return self._pool
+        with self._pool_lock:
+            if self._pool is None and not self._pool_failed:
+                if not os.path.exists(FOCK_WORKER):
+                    self._pool_failed = True     # 没有 worker 脚本：静默走旧模式
+                else:
+                    try:
+                        t0 = time.time()
+                        self._pool = FockWorkerPool(self._fkp, self.pool_size, node=self.node)
+                        _log(f"  [Fock] 常驻 worker 池就绪：{self.pool_size} 个（{time.time() - t0:.2f}s）")
+                    except Exception as e:  # noqa: BLE001
+                        self._pool_failed = True
+                        _log(f"  [Fock] 常驻 worker 启动失败，回退临时进程模式：{e}")
+        return self._pool
+
+    def close(self) -> None:
+        """收尾：结束全部常驻 node worker（download_book 结束时调用；否则子进程会常驻）。"""
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            try:
+                pool.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def unlock(self, content_b64: str, cid: int, timeout: int = 90) -> str:
-        """解密单章 → HTML 字符串。cid 必须是章节号，不是 ccid。
+        """解密单章 → HTML 字符串（优先走常驻 worker，失败回退临时进程）。cid 是章节号，不是 ccid。"""
+        pool = self._get_pool()
+        if pool is not None:
+            try:
+                return pool.unlock(cid, content_b64, timeout=min(float(timeout), 120.0))
+            except Exception as e:  # noqa: BLE001
+                _log(f"  [Fock] 常驻 worker 解密失败（cid={cid}），回退临时进程：{e}")
+        return self._unlock_subprocess(content_b64, cid, timeout)
+
+    def unlock_many(self, jobs: list[tuple], timeout: int = 1200) -> dict:
+        """批量解密（优先常驻 worker 池并发；整池不可用则回退旧的一次性批量进程）。"""
+        if not jobs:
+            return {}
+        pool = self._get_pool()
+        if pool is not None:
+            try:
+                out = pool.unlock_many(jobs, timeout=min(float(timeout), 300.0))
+                if out:
+                    return out
+                _log("  [Fock] 常驻 worker 全部失败，回退临时进程批量模式")
+            except Exception as e:  # noqa: BLE001
+                _log(f"  [Fock] 常驻 worker 批量失败，回退临时进程模式：{e}")
+        return self._unlock_many_subprocess(jobs, timeout)
+
+    # ---- 旧实现（一次性 Node 进程 + 临时 JSON）：保留作回退与对照 ----
+    def _unlock_subprocess(self, content_b64: str, cid: int, timeout: int = 90) -> str:
+        """旧单章实现：subprocess.run(fock_unlock.js)，每章 ~3.5s（含 2.5s+0.6s sleep）。
 
         多线程安全：临时文件名带 uuid，避免 5 个线程同 pid 互相覆盖。
         """
@@ -482,8 +738,8 @@ class FockUnlocker:
                 except OSError:
                     pass
 
-    def unlock_many(self, jobs: list[tuple], timeout: int = 1200) -> dict:
-        """批量解密：一次 Node 进程解开多章，避免每章 spawn 一次（约 2s/次）。
+    def _unlock_many_subprocess(self, jobs: list[tuple], timeout: int = 1200) -> dict:
+        """旧批量实现：一次 Node 进程解开多章，避免每章 spawn 一次（约 2s/次）。
 
         jobs: [(id, cid, content_b64), ...]，id 任意可哈希标记（一般就用 cid）。
         返回 {id: html_str}，键类型与传入的 id 一致（JS 侧统一转字符串，这里映射回来）；

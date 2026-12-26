@@ -47,7 +47,7 @@ if errorlevel 1 (
 
 echo.
 echo [4] 项目文件完整性
-%PY% -c "import qqread_config, qqread_vip, qqread_font;print('    OK 主程序模块可导入')" 2>nul
+%PY% -c "import qqread_config, qqread_vip, qqread_font;print('    OK modules import')" 2>nul
 if errorlevel 1 echo     [×] 模块导入失败，请查看上方报错
 
 echo.

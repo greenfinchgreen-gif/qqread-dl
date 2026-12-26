@@ -19,9 +19,12 @@
   账号无权/未购买的 VIP 章：authStatus=0，服务端固定截 203 字试读（不可伪造绕过）。
 
 【权限边界】
-本脚本只下载当前账号**本身有权阅读**的章节：
-  authStatus=1 + encrypt=true → 正常解密
-  authStatus=0              → 判定无权限，停止整本
+本脚本只下载当前账号**本身有权阅读**的章节（逐章预检后按章取舍）：
+  free（免费章）              → 明文直接下载
+  authStatus=1 + encrypt=true → 账号有权限的 VIP/付费章，解密后下载
+  authStatus=0              → 判定无权限：跳过该章、不写正文（绝不把试读当正文）
+下载整本前先逐章预检（qqread_precheck.py），明确区分可抓取 / 不可抓取章节，
+明细写入 output/<书名>_预检.json；不再因某一章无权限而终止整本。
 不实现任何绕过付费/试读截断的手段。
 
 【依赖自举】
@@ -330,8 +333,21 @@ class VipPipeline:
         html = self.unlocker.unlock(data.get("content") or "", cid)
         return self._decode_font(html, data, cid)
 
+    def close(self) -> None:
+        """收尾：关掉常驻 Node worker 池，并把跨章字形缓存落盘（下次运行直接命中）。"""
+        try:
+            self.unlocker.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            n = self.master.save_glyph_cache()
+            if n:
+                _log(f"  [VIP] 跨章字形缓存已保存 {n} 条")
+        except Exception:  # noqa: BLE001
+            pass
+
     def decode_many(self, items: list[tuple], batch_size: int = 50) -> dict:
-        """批量解多章：Fock 解密一次 Node 进程解多章，字体还原仍逐章做。
+        """批量解多章：Fock 解密走常驻 worker 池并发（无则回退一次性 Node 进程），字体还原仍逐章做。
 
         items: [(pos, cid, data), ...]，pos 是章节在 plan 中的序号。
         返回 {pos: 正文}；批量里失败的章不出现在结果中，
@@ -403,10 +419,15 @@ class StreamWriter:
 # ---------------- 五、下载整本 ----------------
 
 def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
-    """下载整本书：5 线程并发取章节，按章序流式追加写入 output/<书名>.txt。
+    """下载整本书：先逐章预检权限，再取可抓取章节，按章序写入 output/<书名>.txt。
 
-    章节权限判定见 qqread_vip.chapter_rights：
-      免费 → 直接用明文；VIP 但账号有权限 → 解密还原；无权限 → 停止整本。
+    预检（qqread_precheck.precheck_book）逐章调 /api/book/read 判定，明确区分：
+      free    免费章（明文）             → 可抓取
+      vip     账号有权限的 VIP/付费章    → 可抓取（Fock 解密 + 字体还原）
+      denied  无权限（未购买/未订阅）     → 不可抓取：跳过、不写正文（绝不写 203 字试读）
+      error   请求失败                  → 不可抓取：跳过并记入错误
+    逐章明细写入 output/<书名>_预检.json；下载计划只包含可抓取的章节，
+    不再因某一章无权限而整本终止，也不再拿首个非免费章的结果代表整本。
     """
     detail = client.detail(bid)
     title = detail.get("title") or title
@@ -454,41 +475,48 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
     elif vip_n and not can_try_vip:
         _log(f"  [VIP] 共 {vip_n} 章付费/VIP，当前未配置登录态 → 只能下免费部分")
 
-    # 计划：先探测第一个非免费章的权限，静态决定下载范围。
-    # 不能等线程跑到付费章才 stop —— 那会把还在排队的免费章一起丢掉（实测少 1 章）。
+    # 逐章预检：整本下载前先逐章调 /api/book/read 判定权限，明确区分
+    # 「可抓取（free / 有权限的 vip）」与「不可抓取（denied / error）」。
+    # 旧逻辑只看首个非免费章、且遇 denied 就整本停 —— 对「只买了部分章节」的
+    # 账号会把已购章连坐丢掉；逐章预检后按章取舍，无权限章绝不写入正文。
+    from qqread_precheck import precheck_book, save_report, summary_line
     from qqread_vip import chapter_rights
 
-    first_vip = next((c for c in chapters if c.get("free") != 1), None)
-    prefetch: dict[int, dict] = {}
-    if first_vip is None:
-        plan = list(chapters)
-        _log("  全书免费，计划下载全部章节")
-    elif pipeline is None:
-        plan = [c for c in chapters if c.get("free") == 1]
-        _log(f"  无 VIP 解密能力，计划只下前 {len(plan)} 章免费部分")
-    else:
-        probe = client.read(bid, first_vip["cid"])
-        state, why = chapter_rights(probe)
-        prefetch[first_vip["cid"]] = probe
-        if state == "vip":
-            plan = list(chapters)
-            _log(f"  权限探测：{first_vip.get('chapterName')} -> {why}，计划下载全部章节")
-        else:
-            plan = [c for c in chapters if c.get("free") == 1]
-            _log(f"  权限探测：{why} -> 当前账号读不到 VIP 章，"
-                 f"计划只下前 {len(plan)} 章免费部分")
-            _log("  （若刚续费/换号，请重新登录 book.qq.com 并更新凭据文件后再运行）")
-    if max_chapters > 0:
-        plan = plan[:max_chapters]
+    scope = chapters[:max_chapters] if max_chapters > 0 else chapters
+    _log(f"  [预检] 逐章检查 {len(scope)} 章权限（只读，不下载正文）…")
+    t_pre = time.time()
+
+    def _pre_progress(done: int, total: int) -> None:
+        if done % 100 == 0 or done == total:
+            _log(f"  [预检] {done}/{total}")
+
+    pre = precheck_book(client, bid, scope, title=title, progress=_pre_progress)
+    _log(f"  [预检] 完成（{time.time() - t_pre:.1f}s）：{summary_line(pre)}")
+    report_path = save_report(pre)
+    _log(f"  [预检] 逐章明细已写入 {report_path}")
+
+    # 下载计划 = 预检判定为可抓取的章节（保持章序）：
+    #   free → 直接写；vip → 有解密流水线时进入批量解密；
+    #   denied / error → 不进入计划（无权限章连占位都不写正文，只在预检报告里列出）
+    if pipeline is None and pre["counts"]["vip"]:
+        _log(f"  [预检] 注意：{pre['counts']['vip']} 章 VIP 章服务端判定账号有权限，"
+             "但本机无解密流水线（未登录或初始化失败），本次跳过")
+
+    def _fetchable(row: dict) -> bool:
+        return row["state"] == "free" or (row["state"] == "vip" and pipeline is not None)
+
+    fetchable_cids = {r["cid"] for r in pre["chapters"] if _fetchable(r)}
+    plan = [c for c in scope if c["cid"] in fetchable_cids]
+    prefetch: dict[int, dict] = pre["data"]   # 预检已拿到的响应，下载阶段直接复用，不二次请求
     if not plan:
-        raise RuntimeError("没有可下载的章节")
+        raise RuntimeError("没有可下载的章节（逐章预检未发现可抓取的章节）")
 
     os.makedirs(OUT_DIR, exist_ok=True)
     safe_title = "".join(ch for ch in title if ch not in '\\/:*?"<>|').strip() or bid
     out_path = os.path.join(OUT_DIR, f"{safe_title}.txt")
 
     _log(f"《{title}》 共 {len(chapters)} 章（免费 {free_n} / VIP {vip_n}），"
-         f"计划下载 {len(plan)} 章 -> {out_path}")
+         f"预检可抓取 {len(plan)} 章 / 不可抓取 {len(pre['blocked'])} 章 -> {out_path}")
 
     writer = StreamWriter(out_path)
     stop_event = threading.Event()
@@ -498,15 +526,20 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
     counters = {"free": 0, "vip": 0}
     vip_pending: list[tuple] = []  # 抓到的 VIP 章 (pos, cid, data)，第二阶段批量解密
     vip_lock = threading.Lock()
-    denied_pos: dict[str, int | None] = {"pos": None}  # 首个无权限章的位置
 
     sess = f"已登录 {nick}" if nick else "匿名"
     if nick:
         sess += f"（memberType={home.get('memberType')}）"
     head = (f"《{title}》（bid={bid}）\n"
             f"目录共 {len(chapters)} 章：免费 {free_n} 章，VIP/付费 {vip_n} 章\n"
+            f"预检：可抓取 {len(pre['fetchable'])} 章"
+            f"（免费 {pre['counts']['free']} / 有权限VIP {pre['counts']['vip']}），"
+            f"不可抓取 {len(pre['blocked'])} 章"
+            f"（无权限 {pre['counts']['denied']} / 请求失败 {pre['counts']['error']}）\n"
+            f"本次下载 {len(plan)} 章（逐章预检后仅取可抓取章节）\n"
             f"会话：{sess}\n"
-            f"策略：只下载账号有权阅读的章节；遇无权限章停止整本。\n"
+            f"策略：逐章预检；只下载免费章与账号有权限的 VIP/付费章；"
+            f"无权限章跳过，不写入正文。\n"
             + "=" * 40 + "\n\n")
     writer.put(-1, head)
 
@@ -527,13 +560,11 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
             return
 
         state, why = chapter_rights(data)
-        if state == "denied":
-            stop_event.set()
-            with vip_lock:
-                if denied_pos["pos"] is None:
-                    denied_pos["pos"] = pos
-            writer.put(pos, "\n【遇无权限章节，停止整本】\n")
-            _log(f"  cid={cid} 无权限（{why}），停止下载")
+        if state not in ("free", "vip"):
+            # 预检后可抓的章，正常不会走到这里；万一数据有变（会话中途失效等），
+            # 只跳过这一章并记录，不再把其它已购章连坐停掉。
+            writer.put(pos, f"\n【第 {pos + 1} 章本次不可抓取（{why}），跳过】\n")
+            _log(f"  cid={cid} 预检后可抓但本次判定 {state}（{why}），跳过该章")
             return
         if state == "vip":
             # 只抓回来攒着，第二阶段一次 Node 进程批量解密（见本函数末尾）
@@ -575,9 +606,6 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
     # 避免每章 spawn 一次 Node（约 2s/次）。字体还原仍逐章做。
     if pipeline is not None and vip_pending:
         vip_pending.sort(key=lambda t: t[0])
-        if denied_pos["pos"] is not None:
-            # 遇无权限章即停：只解它之前的 VIP 章
-            vip_pending = [t for t in vip_pending if t[0] < denied_pos["pos"]]
         if vip_pending:
             _log(f"  [VIP] 批量解密 {len(vip_pending)} 章…")
             t0 = time.time()
@@ -606,6 +634,15 @@ def download_book(client, bid: str, title: str, max_chapters: int = 0) -> str:
                 writer.put(pos, f"\n{cname}\n\n{text}\n")
                 _log(f"  [{writer.written}/{len(plan)}] {cname} "
                      f"({n} 字, vip){flag}")
+
+    # 收尾：关闭常驻 Node worker 池并保存跨章字形缓存（pipeline 可能被测试替换成没有 close 的假对象）
+    if pipeline is not None:
+        _end = getattr(pipeline, "close", None)
+        if callable(_end):
+            try:
+                _end()
+            except Exception as e:  # noqa: BLE001
+                _log(f"  [VIP] 流水线收尾异常（忽略）: {e}")
 
     writer.close()
 

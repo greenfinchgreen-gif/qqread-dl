@@ -53,11 +53,22 @@ LEGACY_SESSION = os.path.join(HERE, "session_cookies.json")
 # 登录态必需的关键字段（用于判断凭据是否可用）
 KEY_FIELDS = ("uid", "fuid", "usid")
 
-# book.qq.com 的登录鉴权只需要这几个会话字段。浏览器导出的 Cookie 往往
-# 混有 Bing/百度等其它站点，以及同域的统计/埋点字段；实测把这些字段
-# 一起塞进请求头会让 book/detail、book/read 返回 code=-4「登陆鉴权失败」。
-# 仅保留登录必需字段，避免无关 Cookie 污染服务端鉴权。
-SITE_COOKIE_FIELDS = KEY_FIELDS
+# book.qq.com 的登录鉴权所需的会话字段。浏览器导出的 Cookie 往往混有
+# Bing/百度等其它站点，以及同域的统计/埋点字段；实测把无关字段一起塞进
+# 请求头会让 book/detail、book/read 返回 code=-4「登陆鉴权失败」。
+#
+# 2026-12-26 实测（真实扫码登录 + bookshelf/query 回归）：
+#   仅 uid+usid            → code=-4 登陆鉴权失败
+#   +ywguid                → 仍 -4
+#   +ywguid+ywkey          → code=0（书架 27 本，鉴权通过）
+#   +ywguid+ywkey+ywopenid → code=0
+# 因此 ywguid / ywkey 是除 uid/fuid/usid 外同样必需的阅文会话字段；
+# ywopenid / openid 同属阅文登录态字段，一并保留。统计/支付的无关字段
+# （loginType、ywtab、midas_* 等）不放行，避免污染鉴权。
+SITE_COOKIE_FIELDS = (
+    "uid", "fuid", "usid",
+    "ywguid", "ywkey", "ywopenid", "openid",
+)
 
 # 凭据文件模板（首次运行会写出一份到凭据目录，不含任何真实值）
 CREDENTIAL_TEMPLATE = {
