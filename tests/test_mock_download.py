@@ -7,7 +7,7 @@
   B  1-3 free，4-5 denied，6-8 vip                  → 写入 6 章（含已购 6,7,8）
   C  全 vip                                         → 全部写入
   D  1 free，2 vipFlag=1/auth=1/encrypt=False，3 denied → 第 2 章被判不可抓取（缺陷 D1 复现，记录为未覆盖场景）
-  E  1 free，2 vipFlag=0/auth=0/encrypt=False(试读)，3 denied → 试读被当免费正文写入（缺陷 D2 复现，缺陷证据）
+  E  1 free，2 vipFlag=0/auth=0/encrypt=False(试读)，3 denied → 只写第 1 章，拒绝试读（D2 回归）
   F  1 free，2 请求失败(error)，3 denied，4 vip      → error 章不写入、计入「请求失败」
   G  全 vip 但第 2 章解密失败                        → 该章写入占位提示、不计入 VIP 计数（解密失败单独暴露）
 """
@@ -16,15 +16,21 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from contextlib import ExitStack
+from functools import partial
+from pathlib import Path
+from unittest.mock import patch
 
 import helpers as H
+import qqread_output as output
+import qqread_precheck as pre
 
 main = H.main_module()
 
 EXPECTED_STATE = {
     "free": "free", "vip": "vip", "denied": "denied",
     "vip_plain_purchased": "denied",   # 缺陷 D1
-    "lowflag_zero_auth": "free",       # 缺陷 D2
+    "lowflag_zero_auth": "denied",     # D2 回归
     "error": "error",
 }
 
@@ -72,11 +78,8 @@ class TestMockMixedDownload(unittest.TestCase):
         return {"book": bk, "client": client, "out_text": out_text, "report": report,
                 "log": log, "out_path": out_path, "pipelines": pipe_info, "read_calls": read_calls}
 
-    def _assert_common(self, res, expect_trial: bool = False):
-        """报告结构 / 输出分章 / 无试读 的通用校验；返回 (按标题切的 sections, 名称列表)。
-
-        expect_trial=True 仅用于场景 E（缺陷 D2：试读被误判为免费正文写入），此时不校验「无试读」。
-        """
+    def _assert_common(self, res):
+        """校验报告、输出分章和无试读，返回按标题切分的 sections 及名称列表。"""
         bk, report, out_text, log = res["book"], res["report"], res["out_text"], res["log"]
         kinds = bk["kinds"]
         chapters = bk["chapters"]
@@ -118,8 +121,7 @@ class TestMockMixedDownload(unittest.TestCase):
                          f"输出章节集合/顺序不符: 实际 {list(sections.keys())}，期望 {exp_written}")
         for nm in blocked_names:
             self.assertNotIn(nm, out_text, f"不可抓取章标题不应写入输出: {nm}")
-        if not expect_trial:
-            self.assertNotIn(H.TRIAL_MARK, out_text, "无权限试读文本不得写入输出")
+        self.assertNotIn(H.TRIAL_MARK, out_text, "无权限试读文本不得写入输出")
         return sections, names
 
     # ------------------------------------------------------------ 场景 A
@@ -190,11 +192,7 @@ class TestMockMixedDownload(unittest.TestCase):
 
     # ------------------------------------------------------------ 场景 D（缺陷 D1）
     def test_a09_scenario_d_purchased_but_unencrypted_judged_denied(self):
-        """A9-D（缺陷 D1 复现）：1 free；2 = vipFlag=1/authStatus=1/encrypt=False/已购；3 denied → 第 2 章被判 denied、不写入输出。
-
-        该行为即 §4.2 已知逻辑洞：若真实已购章返回 authStatus=1 且 encrypt=false，会被当无权限丢掉。
-        本用例断言「当前实现确实如此」，用于记录未覆盖的真实场景；代码修复后本用例会失败，需同步更新报告。
-        """
+        """A9-D：对未确认的响应继续跳过，报告给出状态不明的原因。"""
         res = self._run("D")
         sections, names = self._assert_common(res)
         out_text, report, log = res["out_text"], res["report"], res["log"]
@@ -206,7 +204,7 @@ class TestMockMixedDownload(unittest.TestCase):
         self.assertIs(r2["encrypt"], False)
         self.assertEqual(r2["状态"], "denied", "已知缺陷 D1：当前实现应把 cid=2 判 denied")
         self.assertEqual(r2["判定"], "不可抓取")
-        self.assertIn("无权限（authStatus=1", r2["原因"], f"原因自相矛盾: {r2['原因']}")
+        self.assertIn("状态不明", r2["原因"])
         self.assertNotIn(names[1], out_text, "缺陷 D1：已购但未加密的第 2 章被丢弃，未写入输出")
         self.assertNotIn("已购正文（服务端未加密的明文）", out_text)
         self.assertEqual(list(sections.keys()), [names[0]])
@@ -216,29 +214,22 @@ class TestMockMixedDownload(unittest.TestCase):
         self.assertEqual(res["pipelines"]["decode_many_calls"], [])
         self.assertEqual(res["pipelines"]["decode_calls"], [])
 
-    # ------------------------------------------------------------ 场景 E（缺陷 D2）
-    def test_a09_scenario_e_zero_flag_zero_auth_trial_written_as_free(self):
-        """A9-E（缺陷 D2 复现）：1 free；2 = vipFlag=0/authStatus=0/encrypt=False/203 字试读；3 denied → 第 2 章被判 free 并把试读写进输出。
-
-        这是 §4.2 第二个逻辑洞的后果：只要服务端对某个无权限章下发 chapterVipFlag=0 + authStatus=0 + 未加密，
-        203 字试读就会被当成免费正文写入 txt。当前实现确实如此；修复后本用例应失败并同步更新报告。
-        """
+    # ------------------------------------------------------------ 场景 E（D2 回归）
+    def test_a09_scenario_e_zero_flag_zero_auth_trial_excluded(self):
+        """A9-E：第 2 章标为免费但无权限，仅报告试读长度，正文只写第 1 章。"""
         res = self._run("E")
-        sections, names = self._assert_common(res, expect_trial=True)  # 预期 state：lowflag_zero_auth → free
-        out_text, report, log = res["out_text"], res["report"], res["log"]
+        sections, names = self._assert_common(res)
+        report = res["report"]
         self.assertEqual(res["book"]["kinds"], ["free", "lowflag_zero_auth", "denied"])
         r2 = report["章节"][1]
-        self.assertEqual(r2["状态"], "free", "已知缺陷 D2：当前实现应把 cid=2 判 free")
-        self.assertEqual(r2["判定"], "可抓取")
+        self.assertEqual(r2["状态"], "denied")
+        self.assertEqual(r2["判定"], "不可抓取")
         self.assertEqual(r2["authStatus"], 0)
         self.assertEqual(r2["chapterVipFlag"], 0)
         self.assertEqual(r2["正文字符数"], 203)
-        # 后果：试读被写入输出正文
-        self.assertIn(names[1], out_text, "缺陷 D2：cid=2 被当作可抓取写入了输出")
-        self.assertIn(H.TRIAL_MARK, sections[names[1]], "缺陷 D2：写入的正是 203 字试读")
-        self.assertEqual(H.char_count(sections[names[1]]), 203)
-        self.assertEqual([r["状态"] for r in report["章节"]], ["free", "free", "denied"])
-        self.assertRegex(log, r"完成：写入 2 章（免费 2 / VIP 0）")
+        self.assertEqual(list(sections), [names[0]])
+        self.assertNotIn(H.TRIAL_MARK, json.dumps(report, ensure_ascii=False))
+        self.assertRegex(res["log"], r"完成：写入 1 章（免费 1 / VIP 0）")
         self.assertEqual(res["pipelines"]["instances"], 1, "书中有付费章 + 已登录 → 仍会构造流水线")
         self.assertEqual(res["pipelines"]["decode_many_calls"], [])
 
@@ -277,6 +268,141 @@ class TestMockMixedDownload(unittest.TestCase):
         self.assertNotIn(names[1] + "\n\n【模拟VIP解密正文】", out_text)
         self.assertRegex(log, r"完成：写入 6 章（免费 0 / VIP 5）")
         self.assertIn("批量解密完成 5/6 章", log)
+
+
+class TestDownloadFlow(unittest.TestCase):
+    """单线程固定通知顺序，保留真实预检、报告和暂存发布。"""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        tmp = stack.enter_context(H.patched_out_dirs(patch_main=False))
+        stack.enter_context(H.mock_download_env(tmp))
+        check = partial(pre.precheck_book, workers=1, sleep=0)
+        stack.enter_context(patch.object(pre, "precheck_book", check))
+        self.events, self.logs = [], []
+        stack.enter_context(patch.multiple(main, THREADS=1, _log=self.logs.append))
+        self.close = stack.enter_context(patch.object(H.FakePipeline, "close", create=True))
+        self.folder = Path(tmp)
+        self.client = H.build_mock_book("A")["client"]
+        self.book = self.folder / f"{self.client.title}.txt"
+        self.report = self.folder / f"{self.client.title}_预检.json"
+
+    def download(self, limit=0):
+        return main.download_book(self.client, self.client.bid, "候选书名", limit, notify=self.events.append)
+
+    @staticmethod
+    def progress(stage, total):
+        return [("progress", (i, total, stage)) for i in range(1, total + 1)]
+
+    def assert_aborted(self):
+        self.close.assert_called_once_with()
+        self.assertFalse(any(line.startswith(("完成：", "部分完成：")) for line in self.logs))
+        self.assertFalse(any(kind == "partial" for kind, _ in self.events))
+
+    def test_limit_order_and_published_paths(self):
+        self.book.write_bytes(b"old")
+        self.report.write_bytes(b"{}")
+        path = self.download(5)
+        bid = self.client.bid
+        self.assertEqual(self.client.calls, [("detail", bid), ("chapters", bid), ("homepage",)]
+                         + [("read", i) for i in range(1, 6)])
+        report = self.folder / f"{self.report.stem} (2).json"
+        self.assertEqual(self.events, self.progress("预检 ", 5) + [("report", str(report))] + self.progress("下载 ", 5))
+        self.assertEqual(path, str(self.folder / f"{self.book.stem} (2).txt"))
+        self.assertEqual(self.book.read_bytes(), b"old")
+        self.assertEqual(self.report.read_bytes(), b"{}")
+        self.assertEqual(json.loads(report.read_text(encoding="utf-8"))["总章数"], 5)
+        self.assertIn("本次下载 5 章", Path(path).read_text(encoding="utf-8"))
+        self.assertEqual([s for s in self.logs if s.startswith("完成：")],
+                         [f"完成：写入 5 章（免费 3 / VIP 2） -> {path}"])
+        self.close.assert_called_once_with()
+
+    def test_partial_combines_precheck_and_execution_errors_once(self):
+        self.client = H.build_mock_book("F")["client"]
+        self.client.mock_decode_fail_cids = {4}
+        path = self.download()
+        report = self.folder / f"{self.client.title}_预检.json"
+        self.assertEqual(self.events, self.progress("预检 ", 4) + [("report", str(report))]
+                         + self.progress("下载 ", 2) + [("partial", 2)])
+        self.assertIn("部分完成：写入 2 章（免费 1 / VIP 0） -> " + path, self.logs)
+        self.assertFalse(any(line.startswith("完成：") for line in self.logs))
+        self.assertEqual(H.FakePipeline.instances[0].decode_calls, [4])
+        self.close.assert_called_once_with()
+
+    def test_empty_catalog_and_invalid_limit_stop_before_precheck(self):
+        with self.assertRaises(TypeError):
+            self.download("bad")
+        with patch.object(self.client, "chapters", return_value=[]), self.assertRaisesRegex(RuntimeError, "目录为空"):
+            self.download()
+        self.assertEqual(self.events, [])
+        self.assertEqual(H.FakePipeline.instances, [])
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertFalse(any(call[0] == "read" for call in self.client.calls))
+
+    def test_empty_plan_still_reports(self):
+        chapter, data = H.make_chapter("denied", 7)
+        self.client = H.MockClient(self.client.title, "9", [chapter], {7: data})
+        with self.assertRaisesRegex(RuntimeError, "没有可下载的章节"):
+            self.download()
+        self.assertEqual(self.events, self.progress("预检 ", 1) + [("report", str(self.report))])
+        self.assertEqual(list(self.folder.iterdir()), [self.report])
+        self.assert_aborted()
+
+    def test_report_failure_stops_before_writing(self):
+        with patch.object(pre, "save_report", side_effect=OSError("报告失败")) as save:
+            with self.assertRaisesRegex(OSError, "报告失败"):
+                self.download(5)
+        save.assert_called_once()
+        self.assertEqual(self.events, self.progress("预检 ", 5))
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assert_aborted()
+
+    def test_batch_exception_preserves_contiguous_prefix(self):
+        with patch.object(H.FakePipeline, "decode_many", side_effect=RuntimeError("批处理异常")) as batch:
+            with self.assertRaisesRegex(RuntimeError, "批处理异常"):
+                self.download(5)
+        batch.assert_called_once()
+        self.assertEqual(self.events[-1], ("progress", (3, 5, "下载 ")))
+        self.assertFalse(self.book.exists())
+        part, = self.folder.glob("*.part")
+        self.assertIn("第3章免费正文", part.read_text(encoding="utf-8"))
+        self.assert_aborted()
+
+    def test_progress_callback_error_reaches_caller(self):
+        failure = RuntimeError("通知失败")
+
+        def notify(event):
+            self.events.append(event)
+            if event == ("progress", (1, 1, "下载 ")):
+                raise failure
+
+        with self.assertRaises(RuntimeError) as caught:
+            main.download_book(self.client, self.client.bid, "候选书名", 1, notify=notify)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(self.events, self.progress("预检 ", 1) + [("report", str(self.report))]
+                         + self.progress("下载 ", 1))
+        self.assertFalse(self.book.exists())
+        self.assert_aborted()
+
+    def test_publish_failure_after_full_progress_is_not_success(self):
+        self.book.write_bytes(b"old")
+        publish = output._publish
+
+        def fail_txt(source, target):
+            if target == self.book:
+                raise PermissionError("发布失败")
+            return publish(source, target)
+
+        with patch.object(output, "_publish", fail_txt), self.assertRaisesRegex(PermissionError, "发布失败"):
+            self.download(5)
+        self.assertEqual(self.events, self.progress("预检 ", 5) + [("report", str(self.report))]
+                         + self.progress("下载 ", 5))
+        self.assertEqual(self.book.read_bytes(), b"old")
+        self.assertEqual(list(self.folder.glob("*.txt")), [self.book])
+        part, = self.folder.glob("*.part")
+        self.assertIn("第5章 模拟章节5", part.read_text(encoding="utf-8"))
+        self.assert_aborted()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@
 
 | 实测指标 | 数值 |
 |---|---|
-| 手写代码量 | 约 2500 行（Python 2243 / JS 273，不含第三方内核） |
+| 生产代码量 | 6,279 行（Python 5,816 / JS 463，含构建脚本，不含第三方内核和测试） |
 | 单章耗时 | 免费章 ~0.2 s；付费章解密 + 还原 1–3 s |
 | 字形还原准确率 | **97.6%–98.2%**（以 203 字官方试读明文为基准回归） |
 | 字形索引构建 | 6763 字，矩阵化改写后提速 **约 18 倍** |
@@ -81,21 +81,23 @@ python main.py
 
 ```mermaid
 flowchart TD
-    A["main.py<br/>交互 · 调度 · 流式写入"] -->|搜索 / 目录| B["qqread_vip.py<br/>协议层 · 权限判定"]
-    B --> P["qqread_precheck.py<br/>逐章预检：free / vip / denied"]
+    GUI["qq_gui.py"] --> A["main.py<br/>交互与调度"]
+    A -->|搜索 / 目录| B["qqread_vip.py<br/>客户端与权限判定"]
+    A --> P["qqread_precheck.py<br/>逐章预检"]
+    P --> B
     P -->|"denied / error<br/>不可抓取"| Z["跳过该章<br/>不写正文"]
-    P -->|"free<br/>明文"| A
-    P -->|"vip 且账号有权限<br/>encrypt=true"| C["fock_unlock.js<br/>Node 离线解密"]
-    C --> D["qqread_font.py<br/>字形识别 · LM 纠错"]
-    D --> A
-    A --> E["output/书名.txt<br/>按章序追加"]
-    P --> R["output/书名_预检.json<br/>逐章可抓取 / 不可抓取明细"]
+    A -->|按计划写入| O["qqread_output.py"]
+    P -->|报告元数据| O
+    O --> E["output/书名.txt"]
+    O --> R["output/书名_预检.json"]
 ```
 
 调度层拿到章节列表后，**先逐章预检权限**（`qqread_precheck.py`）：把每章判为
 可抓取（`free` 免费章 / `vip` 账号有权限的 VIP 章）或不可抓取（`denied` 无权限 /
 `error` 请求失败），逐章明细写入 `output/<书名>_预检.json`。随后只对可抓取章节
-5 线程并发取章，**按章序流式追加写入**目标文件（边下边写，中断不丢已下内容）。
+使用 5 个工作线程，按章序写入同目录的 `.part` 文件。所有位置到齐后发布 TXT。
+同名 TXT 和预检 JSON 自动编号，搜索结果 JSON 仍保留最新一份。
+中断后可查看 `.part` 已写入的连续部分。章节占位提示代表异常，请同时查看日志。
 付费章在进入写入队列前，必须依次通过解密与字形还原两道工序；
 无权限章直接跳过、不写正文，不再因为某一章无权限而终止整本——
 **只买了部分章节的账号也能拿到自己已购的那些章**。
@@ -113,7 +115,7 @@ flowchart TD
 | **字形匹配** | 逐像素比对 / 通用 OCR 模型 | 双向 Chamfer 距离（3-4 距离变换） | 服务端已给出 TTF，可直接渲染出**精确字形**做掩码比对，比 OCR 识别截图更准更快；且伪码位与真字无稳定对应，通用 OCR 覆盖不足 | 需预建 6763 字索引（首次数分钟 / ~200 MB） |
 | **纠错** | 纯几何阈值 或 纯语言模型 | 几何 top-8 + bigram Viterbi，**几何门控**（`margin > 1.2` 时压过 LM） | Chamfer 尺度 0–5、`-logP` 尺度 0–16，直接混加会让 LM 主导，把正确的「即」改成「那」 | 门控阈值需按参照字体实测调参 |
 | **语言模型语料** | 拿已解码的 txt 回灌训练 | 只用**其它书 + 本书免费章明文** | 解码结果自带错字，回灌会自我强化（实测错字从 1 处涨到 9 处） | 新书首次运行需额外拉语料，启动稍慢 |
-| **写入策略** | 全书下完内存拼接再落盘 | 按章序流式追加，`Lock` 保护共享游标 | 内存占用恒定，中断不丢已下内容 | 乱序完成需等待前序章节，失败章节需重试补偿 |
+| **写入策略** | 全书下完内存拼接再落盘 | 连续部分写入临时文件，验证后发布 | 保留已有同名文件 | 前序章节延迟时，后续文本暂存在内存中 |
 | **凭据存放** | 项目内 `config.json` | 项目目录**之外**的 7 级优先级查找 | git 历史不可逆，一旦提交即使 `git rm` 也能被翻出来 | 多一层查找逻辑，用户需知道去哪填 |
 
 关于 Fock 的两个实测细节（都踩过）：
@@ -149,10 +151,10 @@ flowchart TD
 
 | 服务端返回 | 判定 | 行为 |
 |---|---|---|
-| `free`（目录 `free=1`，`chapterVipFlag=0`、`encrypt=false`） | 免费章 | 可抓取：明文直接下载 |
+| `chapterVipFlag=0`、`authStatus=1`、`encrypt=false` 或整数 0 | 免费章 | 仅接受标志明确的非空文本 |
 | `authStatus=1` + `encrypt=true` | 账号有权限（整本 / 单章购买、会员、书券） | 可抓取：Fock 解密 + 字体还原后下载 |
 | `authStatus=0` | 无权限，固定截断 203 字试读 | 不可抓取：**跳过该章、不写正文** |
-| `data` 为空 / 关键字段缺失 / 请求失败 | 无法确认权限 | 不可抓取（`error`）：跳过并记入错误 |
+| `data` 为空 / 免费标志缺失 / 请求失败 | 无法确认权限 | 跳过，记录为 `denied` 或 `error` |
 
 预检结果写入 `output/<书名>_预检.json`（每章一行：序号 / cid / 章节名 / 判定 /
 状态 / 原因 / 响应关键字段 / 正文字符数），控制台同时打印汇总：
@@ -178,7 +180,9 @@ flowchart TD
 
 | 文件 | 职责 |
 |---|---|
-| `main.py` | 调度层：依赖自举、交互搜索、逐章预检后并发下载、流式写入 |
+| `main.py` | 依赖自举、搜索结果整理、任务调度与进度通知 |
+| `qqread_output.py` | 清理文件名、按章序写入、校验完整性、保护已有文件 |
+| `text_to_json.py` | 独立离线工具，把单行键值文本转换为扁平 JSON |
 | `qqread_precheck.py` | 预检层：逐章调 `book/read` 判权限，区分可抓取 / 不可抓取，写 `output/<书名>_预检.json` |
 | `qqread_vip.py` | 协议层：会话 Cookie、HTTP 请求、fkp 密钥、调 Node 解密、**权限判定** |
 | `qqread_font.py` | 字体层：TTF 解析、CSS 规则、字形识别、语言模型纠错 |
@@ -188,13 +192,45 @@ flowchart TD
 | `fock_unlock.js` | Fock 解密器（Node CLI，一次性进程，作为回退路径保留） |
 | `lib/fock_worker.js` | Fock 常驻 worker（NDJSON 长连接、内存加载 patched glue；`FockWorkerPool` 并发） |
 | `lib/fock_glue.js` | Fock 内核（wasm2js 产物，**不可重建，必须随仓库分发**） |
-| `tests/` | 离线/联网测试套件（`run_all.py` 一键入口；`test_font_opt.py` 为性能优化回归） |
-| `docs/` · `deliverables/` | 接口文档、交接对齐；测试报告、GUI 说明、VIP 结果、性能优化报告（真实书架书单含个人数据，不入库，仅本机生成于 `output/书架书单.json`） |
+| `tests/` | 离线回归、界面状态检查和性能测试，运行方法见下文 |
 | `*.bat` | Windows 一键脚本，见[第八节](#八环境与故障排查) |
 | `build_exe.py` / `qqread-dl.spec` | PyInstaller 单文件 exe 构建脚本与配置（`dist/qqread-dl.exe` 发布到 Releases） |
 
 分层原则：**协议层不知道字体，字体层不知道网络，配置层不打印任何密钥值。**
 三层都可以单独 import 自检，互不牵连。
+
+### 离线文本转 JSON
+
+在项目根目录运行以下命令，粘贴一行文本后按回车。输入时终端不显示原文。也可通过标准输入传入一行 UTF-8 文本。
+
+```bat
+python -B -X utf8 text_to_json.py output\example.json
+```
+
+以虚构的 `code=0007; note=a%2B+b==; empty=` 为例，生成的文件内容如下。
+
+```json
+{
+  "code": "0007",
+  "note": "a%2B+b==",
+  "empty": ""
+}
+```
+
+- 可带 `Cookie:` 前缀和一个末尾分号。用英文分号分隔字段，字段名区分大小写。首个等号之后到下一个分号之前的内容原样保留为字符串，包括空格和额外的等号。
+- **成功后会整体替换指定的 `.json` 文件**，不会合并旧字段或补造缺失字段。空输入、重复字段、缺少等号、多行输入或写入失败时保留旧文件。
+- 工具只做格式转换，不查找账号配置、不联网、不验证登录状态。生成的 JSON 是明文，请妥善保管。
+
+### 离线验证
+
+在项目根目录运行以下命令。第一条运行回归测试，第二条输出 8 组界面状态供比对。两者均使用模拟数据，无需登录。
+
+```bat
+python -B -X utf8 tests/run_offline.py
+python -B -X utf8 tests/bench_local.py --probe
+```
+
+`tests/run_all.py` 另含联网和登录态用例，运行时可能生成 `tests/_out/` 和本地书单。请勿提交这些文件。
 
 ---
 
@@ -285,11 +321,10 @@ python qqread_precheck.py --search 剑来 --limit 50   :: 按关键词取第一�
 
 ## 九、已知局限
 
-诚实列出，也是后续可改进的方向：
-
+- **扫码超时**：曾出现手机微信已确认、电脑端仍在等待并最终超时的情况。原因待查。
 - **形近字**：几何方法无法区分骨架一致的形近字，准确率停在 97.6%–98.2%，剩余误差靠语料兜底。
 - **跨章缓存只覆盖 fixedFont**：fixedFont 池固定（30 章里只有 10 个文件 md5，跨章命中 39%，落盘 `cache/glyph_cache_v1.pkl`）；
-  randomFont 每章不同，只能逐章现算。冷缓存单章仍有两次 6763×6400 GEMM，纯 Python/numpy 下是主要下限（详见 `deliverables/性能优化报告.md`）。
+  randomFont 每章不同，只能逐章现算。冷缓存单章仍有两次 6763×6400 GEMM，纯 Python/numpy 下是主要下限。
 - **付费章仍慢于免费章**：需 Node 解密 + 字形识别（冷缓存 ~1–1.7 s/章 vs 免费章 0.2 s；热缓存 0.04 s/章）。
 - **强依赖 Node 运行时**：付费章路径必须装 Node，免费章不需要。
 - **一键脚本只覆盖 Windows**：代码本身跨平台，Linux/macOS 需手敲命令。
@@ -317,26 +352,6 @@ git diff --cached --stat  :: 确认改动范围符合预期
 
 密钥处理原则：不明文写死在代码里 · 支持完全不落盘 · 日志脱敏只留前 4 位 ·
 项目内零凭据 · 失效即更新、历史凭据不入库备份。
-
----
-
-## 附：2026-12-26 新增与优化摘要
-
-- **图形界面**：`qq_gui.py`（双击 `GUI运行.bat`）——账号状态、微信扫码登录对话框（显示二维码）、我的书架、
-  关键词搜索、逐章预检、下载、日志与进度；网络/IO 全部在后台线程，日志经队列回 UI。
-- **登录辅助**：`qq_login_win.py`（Playwright + 本机 Edge，单窗口放大二维码，扫码后自动抓 Cookie 写入
-  `%USERPROFILE%\.qqread\credentials.json`）；`qq_login_manual.py`（独立 Edge 手动登录 + CDP 监听 Cookie，任意登录方式均可）。
-- **逐章预检**：`qqread_precheck.py` 对目录逐章调 `book/read`，区分 `free / vip / denied / error`，
-  写 `output/<书名>_预检.json`；`download_book` 先预检、只抓可抓章、无权限章不写正文。
-- **解密性能**：`lib/fock_worker.js` 常驻 worker 池（去掉每批 2.5 s + 0.6 s 固定等待，单章解锁 3.5 s → 7 ms）；
-  字体层 `getmask2` 快路径渲染、float32 距离变换、`BytesIO` 内存字体（零临时文件）、跨章字形缓存、
-  `topk_batch` 预分配缓冲 + 镜像复用 DT + 向量化 top-k。实测与细节见 `deliverables/性能优化报告.md`。
-- **修正**：`SITE_COOKIE_FIELDS` 补齐 `ywguid/ywkey/ywopenid/openid`（否则书架/已购章接口 `-4`）；
-  `fetch_fkp()` 每次从 SSR 页现取 `fuid` 并写回 Cookie（密文按 `fuid` 加密；否则 Fock 解锁 `code=-2`）。
-- **测试**：`tests/` 共 72+ 项（匿名基线、权限矩阵、mock 下载、真实书架/已购章、VIP 会员章、字体优化回归），
-  入口 `python -X utf8 tests\run_all.py`；产物在 `tests/_out/`（已 gitignore）。
-- 已知待办：`chapter_rights` 两处边界判定洞（`authStatus=1, encrypt=false` 判 denied；
-  `chapterVipFlag=0/None, authStatus=0, encrypt=false` 判 free 可能写入 203 字试读），详见 `deliverables/测试报告.md` 的 P1/P2。
 
 ---
 

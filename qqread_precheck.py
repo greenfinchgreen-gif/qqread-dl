@@ -26,17 +26,19 @@ QQ阅读一本书里各章的权限是**按章独立**的：VIP/付费章里，�
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from queue import SimpleQueue
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import qqread_config as cfg   # noqa: E402,F401  凭据/缓存隔离层
 import qqread_vip as vip      # noqa: E402
+from qqread_output import book_stem, save_json
 
 OUT_DIR = os.path.join(cfg.app_dir(), "output")
 
@@ -58,7 +60,11 @@ def _probe(client, bid: str, cid: int) -> tuple[str, str, dict | None]:
         data = client.read(bid, cid)
     except Exception as e:  # noqa: BLE001
         return "error", f"请求失败: {e}", None
+    if isinstance(data, dict) and data.get("content") is not None and not isinstance(data["content"], str):
+        return "error", "章节内容类型异常", None
     state, why = vip.chapter_rights(data)
+    if state in FETCHABLE_STATES and not (data.get("content") or "").strip():
+        return "error", "章节内容为空", None
     return state, why, data
 
 
@@ -87,6 +93,8 @@ def precheck_book(client, bid: str, chapters: list[dict] | None = None, title: s
         "data": {cid: 原始响应},          # 供下载阶段复用，避免二次请求
       }
     """
+    if workers < 1 or sleep < 0:
+        raise ValueError("workers 必须大于 0，sleep 不能为负数")
     if chapters is None:
         chapters = client.chapters(bid)
     total = len(chapters)
@@ -94,17 +102,34 @@ def precheck_book(client, bid: str, chapters: list[dict] | None = None, title: s
     data_by_cid: dict[int, dict] = {}
     done = 0
 
-    def job(i: int, cid: int):
-        if sleep:
-            time.sleep(sleep * (i % workers))   # 错峰限速（在 worker 线程内睡）
-        state, why, data = _probe(client, bid, cid)
-        return i, state, why, data
+    def worker():
+        try:
+            for i, cid in iter(pending.get, None):
+                if sleep:
+                    time.sleep(sleep * (i % workers))   # 错峰限速（在 worker 线程内睡）
+                state, why, data = _probe(client, bid, cid)
+                completed.put((i, state, why, data))
+        except BaseException as exc:
+            completed.put(exc)  # 唤醒等待结果的调用线程，由它向外传播异常
 
     if total:
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            futs = [pool.submit(job, i, c["cid"]) for i, c in enumerate(chapters)]
-            for fut in as_completed(futs):
-                i, state, why, data = fut.result()
+        pending = SimpleQueue()
+        completed = SimpleQueue()
+        with ThreadPoolExecutor(max_workers=workers) as pool, ExitStack() as stop:
+            # 只预排一轮后续章节。按完成顺序补位，慢章不阻塞后续检查。
+            submitted = 0
+            while done < total:
+                while submitted < total and submitted - done < 2 * workers:
+                    pending.put((submitted, chapters[submitted]["cid"]))
+                    if submitted < workers:
+                        # 先登记退出信号，启动或进度回调失败时也能在关闭线程池前唤醒工作线程。
+                        stop.callback(pending.put, None)
+                        pool.submit(worker)
+                    submitted += 1
+                result = completed.get()
+                if isinstance(result, BaseException):
+                    raise result
+                i, state, why, data = result
                 c = chapters[i]
                 cid = c["cid"]
                 row = {
@@ -115,7 +140,7 @@ def precheck_book(client, bid: str, chapters: list[dict] | None = None, title: s
                     "purchased": c.get("purchased"),
                     "state": state,
                     "reason": why,
-                    "content_len": len((data or {}).get("content") or ""),
+                    "content_len": len(data.get("content") or "") if isinstance(data, dict) else 0,
                 }
                 if isinstance(data, dict):
                     for k in ("chapterVipFlag", "authStatus", "encrypt",
@@ -150,9 +175,7 @@ def summary_line(report: dict) -> str:
 def save_report(report: dict, out_dir: str | None = None) -> str:
     """把逐章预检结果写成 JSON（只含判定元数据，不含正文），返回文件路径。"""
     out_dir = out_dir or OUT_DIR
-    os.makedirs(out_dir, exist_ok=True)
-    name = report.get("title") or str(report["bid"])
-    safe = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip() or str(report["bid"])
+    safe = book_stem(report.get("title"), report["bid"])
     path = os.path.join(out_dir, f"{safe}_预检.json")
     c = report["counts"]
     chapters_out = []
@@ -184,9 +207,7 @@ def save_report(report: dict, out_dir: str | None = None) -> str:
         },
         "章节": chapters_out,
     }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    return path
+    return save_json(path, payload)
 
 
 # ---------------------------------------------------------------- CLI

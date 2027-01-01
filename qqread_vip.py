@@ -796,10 +796,7 @@ def chapter_rights(data: dict) -> tuple[str, str]:
       "vip"     账号有权限的 VIP 章，encrypt/fontEncrypt 需解密
       "denied"  无权限（未购买/未订阅/会话失效），必须停止
     """
-    # 空 data 必须先拦下：会话失效时 /api/book/read 会返回 code=0 但 data={}，
-    # 此时 chapterVipFlag/authStatus 全是 None。若不先判空，就会命中下面的
-    # 「免费章」分支，把 VIP 章当成免费章一路下下去——那是危险的误判（会把
-    # 203 字试读当正文写进 txt）。宁可判 denied 停下，也不能静默降级。
+    # 先拦下空或非字典响应，以免把缺字段的试读当作正文。
     if not isinstance(data, dict) or not data:
         return "denied", "响应 data 为空（会话可能已失效，需重新导出 Cookie）"
 
@@ -813,13 +810,17 @@ def chapter_rights(data: dict) -> tuple[str, str]:
     if ctype is None and auth is None:
         return "denied", f"响应缺 chapterVipFlag/authStatus（{list(data)[:6]}）"
 
-    if ctype != 1 and (auth in (None, 0, 1)) and not encrypt:
+    # 免费章必须明确授权且未加密。前两项只认整数，encrypt 只认 false 或整数 0。
+    if (type(ctype) is int and ctype == 0
+            and type(auth) is int and auth == 1
+            and type(data.get("encrypt")) in (bool, int) and not encrypt):
         return "free", "免费章"
     if auth == 1 and encrypt:
         layers = "Fock" + ("+字体反爬" if font_enc else "")
         return "vip", f"VIP章（有权限，需解 {layers}）"
-    if auth == 0 or (ctype == 1 and not encrypt):
-        return "denied", f"无权限（authStatus={auth}, 试读 {len(content)} 字）"
+    if auth == 0:
+        size = len(content) if isinstance(content, str) else 0
+        return "denied", f"无权限（authStatus=0, 试读 {size} 字）"
     return "denied", f"状态不明（chapterVipFlag={ctype}, authStatus={auth}, encrypt={encrypt}）"
 
 

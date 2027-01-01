@@ -264,5 +264,29 @@ class TestBFlowOnMockLogin(unittest.TestCase):
                 self.assertIn(k, b, f"书条目缺字段 {k}")
 
 
+class TestDownloadCLI(unittest.TestCase):
+    def test_cli_forwards_selection_and_only_logs_returned_path_on_success(self):
+        client = mock.Mock()
+        rows = [{"bid": i, "title": f"模拟书{i}", "author": "作者"} for i in (1, 2)]
+        client.get_json.return_value = {"code": 0, "data": {"bookList": rows}}
+        path = "模拟书2 (2).txt"
+        with mock.patch.object(vip, "load_cookies", return_value={}), \
+             mock.patch.object(vip, "Client", return_value=client), \
+             mock.patch.object(main, "_bootstrap"), mock.patch.object(main, "save_search_json"), \
+             mock.patch.object(main, "_ask_required", return_value="模拟"), \
+             mock.patch.object(main, "_ask", return_value="2"):
+            for error in (None, OSError("模拟输出失败")):
+                with self.subTest(error=error), H.capture_logs() as log, \
+                     mock.patch.object(main, "download_book", return_value=path, side_effect=error) as download:
+                    if error:
+                        with self.assertRaisesRegex(OSError, "模拟输出失败"):
+                            main.main()
+                    else:
+                        main.main()
+                    download.assert_called_once_with(client, "2", "模拟书2")
+                    output = [line for line in log.getvalue().splitlines() if line.startswith("输出文件:")]
+                    self.assertEqual(output, [] if error else [f"输出文件: {path}"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

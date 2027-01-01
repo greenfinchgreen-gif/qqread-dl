@@ -5,10 +5,10 @@
     python qq_gui.py            # 启动图形界面（推荐双击 GUI运行.bat）
     python qq_gui.py --smoke    # 自测：创建完整窗口 0.8s 后自动关闭并打印 SMOKE OK
 
-设计约束（见 docs/交接对齐.md §6）：
+界面设计约束：
   * 只使用标准库 tkinter + 已安装的 Pillow（Pillow 可缺省：缺省时仅二维码不能内嵌显示）；
-  * 不修改任何现有模块（main.py / qqread_*.py / qq_login_win.py）；
-  * 所有网络 / IO 都在 daemon 后台线程里跑，界面更新只经由 queue.Queue + root.after 轮询；
+  * 搜索、预检和下载运行在后台线程，主线程通过 queue.SimpleQueue 和 root.after 更新界面。
+  * 下载事件单独报告进度、预检文件和部分完成状态。
   * 日志重定向：把 main / qqread_vip / qqread_precheck / qqread_config 的 _log 改为写入队列，
     并对 Cookie 形状的键值做脱敏，绝不显示 Cookie 值；
   * import 本模块不会创建任何 Tk 窗口（入口在 if __name__ == "__main__"）。
@@ -21,8 +21,8 @@
      表格列 bid / 书名 / 作者 / 已读章(lastReadChapterId) / 总章(lastChapterId)；
      未登录（code=-4）时只提示「未登录，请先扫码登录」，不崩溃。
   3) 「搜索 & 下载」页签：关键词搜索（booksearch/query，前 10 条）→ 选中后「逐章预检」
-     （qqread_precheck.precheck_book + save_report）或「下载」（main.download_book），
-     max_chapters 输入框（默认 0=全部）。
+     （qqread_precheck.precheck_book + save_report）或「下载」（main.download_book）。
+     两个页签共用上方的单次最多章数输入框（默认 0，留空或填 0 表示全部）。
   4) 底部：进度条 + 状态文本 + 只读滚动日志区；下载完成后弹窗给出输出文件，
      可「打开文件」「打开目录」（os.startfile）、「打开预检报告」。
 """
@@ -58,11 +58,12 @@ import main as core              # noqa: E402  搜索 / 下载流水线（只调
 
 BOOKSHELF_PAGE_SIZE = 100
 BOOKSHELF_MAX_PAGES = 100      # 安全上限（最多 10000 本）
-SEARCH_PAGE_SIZE = 10
+SEARCH_PAGE_SIZE = core.TOP_N
 
 LOGIN_TIMEOUT = 600            # 扫码登录最长等待秒数
 LOGIN_POLL_MS = 1000           # 登录状态文件轮询间隔
 UI_POLL_MS = 100               # 队列轮询间隔
+UI_BATCH = 512                 # 每轮最多处理的消息数，给 Tk 留出重绘和响应输入的机会
 LOG_MAX_LINES = 4000           # 日志区最多保留行数
 
 PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
@@ -88,7 +89,7 @@ def _redact(text: object) -> str:
     return _KV_RE.sub(lambda m: m.group(1) + "=***", str(text))
 
 
-_QUEUE: "queue.Queue | None" = None
+_QUEUE: "queue.SimpleQueue | None" = None
 
 
 def _gui_log(msg) -> None:
@@ -231,27 +232,7 @@ def shelf_row(item: dict) -> dict:
 
 
 def search_books(keyword: str) -> list[dict]:
-    """关键词搜索前 10 条（booksearch/query），返回 [{bid, title, author}]。"""
-    keyword = (keyword or "").strip()
-    if not keyword:
-        raise ValueError("搜索关键词不能为空")
-    client = vip.Client(vip.load_cookies())
-    j = client.get_json("booksearch/query",
-                        {"keyWord": keyword, "pageNo": 1, "pageSize": SEARCH_PAGE_SIZE})
-    code = j.get("code")
-    if code != 0:
-        raise RuntimeError(f"booksearch/query 返回 code={code} msg={j.get('msg') or ''}")
-    book_list = (j.get("data") or {}).get("bookList") or []
-    rows: list[dict] = []
-    for b in book_list[:SEARCH_PAGE_SIZE]:
-        if not isinstance(b, dict):
-            continue
-        rows.append({
-            "bid": str(b.get("bid") if b.get("bid") is not None else ""),
-            "title": b.get("title") or "",
-            "author": b.get("author") or "",
-        })
-    return rows
+    return core.search_rows(vip.Client(vip.load_cookies()), keyword, SEARCH_PAGE_SIZE)
 
 
 def read_login_status() -> dict:
@@ -294,7 +275,7 @@ class App:
     def __init__(self, root: "tk.Tk", auto: bool = True) -> None:
         self.root = root
         self.auto = auto
-        self.q: queue.Queue = queue.Queue()
+        self.q = queue.SimpleQueue()
         global _QUEUE
         _QUEUE = self.q
         _install_log_redirect()
@@ -372,6 +353,12 @@ class App:
         self.refresh_bookshelf()
 
     def _on_close(self) -> None:
+        if self.task:
+            from tkinter import messagebox
+            if not messagebox.askokcancel(
+                    "任务尚未完成", "现在退出会中断当前任务。已写入的正文会保留在 .part 文件中。\n确定退出吗？",
+                    parent=self.root, default="cancel"):
+                return
         self._closing = True
         d = self.login
         proc = d.get("proc")
@@ -437,6 +424,15 @@ class App:
                                      wrap="word", font=("Consolas", 10))
         self.log_text.pack(side="left", fill="both", expand=True)
 
+        limits = ttk.Frame(root, padding=(10, 2, 10, 2))
+        limits.pack(side="top", fill="x")
+        ttk.Label(limits, text="单次最多章数：").pack(side="left")
+        self.max_var = tk.StringVar(value="0")
+        self.max_entry = ttk.Entry(limits, textvariable=self.max_var, width=6)
+        self.max_entry.pack(side="left")
+        ttk.Label(limits, text="书架和搜索页的预检、下载共用。留空或填 0 表示全部章节，大书较慢。",
+                  foreground="#666666").pack(side="left", padx=(8, 0))
+
         # ---- 中间：两页签 ----
         self.nb = ttk.Notebook(root)
         self.nb.pack(side="top", fill="both", expand=True, padx=10, pady=(4, 4))
@@ -448,11 +444,31 @@ class App:
         self._build_shelf_tab()
         self._build_search_tab()
 
+    @staticmethod
+    def _book_table(t, specs, on_select):
+        import tkinter.ttk as ttk
+        treef = ttk.Frame(t)
+        treef.pack(side="top", fill="both", expand=True, pady=(6, 0))
+        tree = ttk.Treeview(treef, columns=[s[0] for s in specs], show="headings", selectmode="browse")
+        for cid, text, w, anchor, stretch in specs:
+            tree.heading(cid, text=text, anchor=anchor)
+            tree.column(cid, width=w, minwidth=50, anchor=anchor, stretch=stretch)
+        ys = ttk.Scrollbar(treef, orient="vertical", command=tree.yview)
+        xs = ttk.Scrollbar(treef, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ys.grid(row=0, column=1, sticky="ns")
+        xs.grid(row=1, column=0, sticky="ew")
+        treef.rowconfigure(0, weight=1)
+        treef.columnconfigure(0, weight=1)
+        tree.bind("<<TreeviewSelect>>", on_select)
+        return tree
+
     def _build_shelf_tab(self) -> None:
         import tkinter.ttk as ttk
         t = self.tab_shelf
 
-        ttk.Label(t, text="未登录时请点右上角「微信扫码登录」；预检 / 下载的范围取「搜索 & 下载」页的 max_chapters 设置。",
+        ttk.Label(t, text="未登录时请点右上角「微信扫码登录」。",
                   foreground="#666666").pack(side="bottom", anchor="w", pady=(4, 0))
 
         bar = ttk.Frame(t)
@@ -468,25 +484,10 @@ class App:
                                         state="disabled")
         self.btn_shelf_pre.pack(side="right")
 
-        treef = ttk.Frame(t)
-        treef.pack(side="top", fill="both", expand=True, pady=(6, 0))
-        cols = ("bid", "title", "author", "last_read", "last_chapter")
-        self.shelf_tree = ttk.Treeview(treef, columns=cols, show="headings", selectmode="browse")
         specs = (("bid", "bid", 110, "w", False), ("title", "书名", 340, "w", True),
                  ("author", "作者", 150, "w", False), ("last_read", "已读章", 80, "center", False),
                  ("last_chapter", "总章", 80, "center", False))
-        for cid, text, w, anchor, stretch in specs:
-            self.shelf_tree.heading(cid, text=text, anchor=anchor)
-            self.shelf_tree.column(cid, width=w, minwidth=50, anchor=anchor, stretch=stretch)
-        ys = ttk.Scrollbar(treef, orient="vertical", command=self.shelf_tree.yview)
-        xs = ttk.Scrollbar(treef, orient="horizontal", command=self.shelf_tree.xview)
-        self.shelf_tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
-        self.shelf_tree.grid(row=0, column=0, sticky="nsew")
-        ys.grid(row=0, column=1, sticky="ns")
-        xs.grid(row=1, column=0, sticky="ew")
-        treef.rowconfigure(0, weight=1)
-        treef.columnconfigure(0, weight=1)
-        self.shelf_tree.bind("<<TreeviewSelect>>", lambda e: self._update_action_buttons())
+        self.shelf_tree = self._book_table(t, specs, lambda e: self._update_action_buttons())
 
     def _build_search_tab(self) -> None:
         import tkinter as tk
@@ -506,30 +507,10 @@ class App:
         self.kw_entry.bind("<Return>", lambda e: self.do_search())
         self.btn_search = ttk.Button(qf, text="搜索", command=self.do_search)
         self.btn_search.pack(side="left")
-        ttk.Label(qf, text="  单次最多章数 max_chapters：").pack(side="left", padx=(12, 0))
-        self.max_var = tk.StringVar(value="0")
-        self.max_entry = ttk.Entry(qf, textvariable=self.max_var, width=6)
-        self.max_entry.pack(side="left")
-        ttk.Label(qf, text="0=全部；大书较慢", foreground="#666666").pack(side="left", padx=(6, 0))
 
-        treef = ttk.Frame(t)
-        treef.pack(side="top", fill="both", expand=True, pady=(6, 0))
-        cols = ("title", "author", "bid")
-        self.search_tree = ttk.Treeview(treef, columns=cols, show="headings", selectmode="browse")
         specs = (("title", "书名", 360, "w", True), ("author", "作者", 170, "w", False),
                  ("bid", "bid", 120, "w", False))
-        for cid, text, w, anchor, stretch in specs:
-            self.search_tree.heading(cid, text=text, anchor=anchor)
-            self.search_tree.column(cid, width=w, minwidth=50, anchor=anchor, stretch=stretch)
-        ys = ttk.Scrollbar(treef, orient="vertical", command=self.search_tree.yview)
-        xs = ttk.Scrollbar(treef, orient="horizontal", command=self.search_tree.xview)
-        self.search_tree.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
-        self.search_tree.grid(row=0, column=0, sticky="nsew")
-        ys.grid(row=0, column=1, sticky="ns")
-        xs.grid(row=1, column=0, sticky="ew")
-        treef.rowconfigure(0, weight=1)
-        treef.columnconfigure(0, weight=1)
-        self.search_tree.bind("<<TreeviewSelect>>", self._on_search_select)
+        self.search_tree = self._book_table(t, specs, self._on_search_select)
 
         af = ttk.Frame(t)
         af.pack(side="top", fill="x", pady=(6, 0))
@@ -544,55 +525,74 @@ class App:
 
     # ------------------------------------------------------------ 日志 / 状态
 
-    def _append_log(self, text) -> None:
+    def _append_log(self, text, *more) -> None:
         if self._closing:
             return
+        import tkinter as tk
+        log = self.log_text
+        prefix = time.strftime("[%H:%M:%S] ")
         try:
-            ts = time.strftime("%H:%M:%S")
-            self.log_text.configure(state="normal")
-            self.log_text.insert("end", f"[{ts}] {text}\n")
-            self.log_text.configure(state="disabled")
-            self.log_text.see("end")
-            self._trim_log()
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _trim_log(self) -> None:
-        try:
-            lines = int(self.log_text.index("end-1c").split(".")[0])
-            if lines > LOG_MAX_LINES:
-                self.log_text.configure(state="normal")
-                self.log_text.delete("1.0", f"{lines - LOG_MAX_LINES}.0")
-                self.log_text.configure(state="disabled")
-        except Exception:  # noqa: BLE001
+            log.configure(state="normal")
+            try:
+                log.insert("end", "".join(f"{prefix}{s}\n" for s in (text, *more)))
+                # Tk 在文本尾部另保留一个换行符。
+                first = int(log.index("end-1c").split(".")[0]) - LOG_MAX_LINES
+                if first > 1:
+                    log.delete("1.0", f"{first}.0")
+            finally:
+                log.configure(state="disabled")
+            log.see("end")
+        except tk.TclError:
             pass
 
     def clear_log(self) -> None:
+        self.log_text.configure(state="normal")
         try:
-            self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
+        finally:
             self.log_text.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
 
     def _set_status(self, text: str) -> None:
-        try:
-            self.status_lbl.configure(text=text)
-        except Exception:  # noqa: BLE001
-            pass
+        self.status_lbl.configure(text=text)
+
+    def _set_search_status(self, text: str) -> None:
+        if self.task is None:
+            self._set_status(text)
 
     # ------------------------------------------------------------ 队列轮询
 
     def _poll(self) -> None:
         if self._closing:
             return
+        logs = []
+        progress = None
+
+        def flush():
+            nonlocal progress
+            if logs:
+                self._append_log(*logs)
+                logs.clear()
+            if progress is not None:
+                self._progress_set(*progress)
+                progress = None
+
         try:
-            while True:
+            for _ in range(UI_BATCH):
                 try:
                     kind, payload = self.q.get_nowait()
                 except queue.Empty:
                     break
-                self._handle(kind, payload)
+                if kind == "log":
+                    logs.append(payload)
+                elif kind == "progress":
+                    progress = payload
+                else:
+                    # 完成、失败、弹窗等事件必须排在此前的日志和进度之后。
+                    flush()
+                    self._handle(kind, payload)
+                    if self._closing:
+                        return
+            flush()
         except Exception as e:  # noqa: BLE001  （含窗口已销毁的 TclError）
             try:
                 if not self._closing and self.root.winfo_exists():
@@ -601,7 +601,7 @@ class App:
                 return
         if not self._closing:
             try:
-                self.root.after(UI_POLL_MS, self._poll)
+                self.root.after(UI_POLL_MS if self.q.empty() else 1, self._poll)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -609,39 +609,17 @@ class App:
         import tkinter as tk
         from tkinter import messagebox
 
-        if kind == "log":
-            text = str(payload)
-            self._append_log(text)
-            # 下载阶段的进度：解析 main.download_book 的固定日志格式
-            if isinstance(self.task, dict) and self.task.get("kind") == "download":
-                m = re.search(r"\[预检\]\s+(\d+)/(\d+)", text)
-                if m:
-                    self._progress_set(int(m.group(1)), int(m.group(2)), "预检 ")
-                else:
-                    m = re.search(r"\[(\d+)/(\d+)\]\s", text)
-                    if m and int(m.group(2)) > 0:
-                        self._progress_set(int(m.group(1)), int(m.group(2)), "下载 ")
-            return
-
         if kind == "account":
             self.account_busy = False
-            try:
-                self.btn_acc_refresh.configure(state="normal")
-            except tk.TclError:
-                pass
-            try:
-                self.acc_label.configure(text=_fmt_account(payload))
-            except tk.TclError:
-                pass
-            self._append_log("[账号] " + _fmt_account(payload))
+            self.btn_acc_refresh.configure(state="normal")
+            description = _fmt_account(payload)
+            self.acc_label.configure(text=description)
+            self._append_log("[账号] " + description)
             return
 
         if kind == "bookshelf":
             self.shelf_busy = False
-            try:
-                self.btn_shelf_refresh.configure(state="normal")
-            except tk.TclError:
-                pass
+            self.btn_shelf_refresh.configure(state="normal")
             self.shelf_tree.delete(*self.shelf_tree.get_children())
             self.shelf_items = []
             if not payload.get("ok"):
@@ -670,12 +648,11 @@ class App:
             self._update_action_buttons()
             return
 
-        if kind == "search_done":
+        if kind in ("search_done", "search_error"):
             self.search_busy = False
-            try:
-                self.btn_search.configure(state="normal")
-            except tk.TclError:
-                pass
+            self.btn_search.configure(state="normal")
+
+        if kind == "search_done":
             self.search_tree.delete(*self.search_tree.get_children())
             self.search_results = payload.get("rows") or []
             for i, row in enumerate(self.search_results):
@@ -684,28 +661,28 @@ class App:
             self.target_lbl.configure(text="当前目标：（未选择，请点选搜索结果）")
             kw = payload.get("keyword") or ""
             n = len(self.search_results)
-            self._append_log(f"[搜索] 「{kw}」返回 {n} 条")
-            for i, row in enumerate(self.search_results, 1):
-                self._append_log(f"    [{i}] {row['title']} —— {row['author']} (bid={row['bid']})")
-            self._set_status(f"搜索完成：「{kw}」{n} 条")
+            self._append_log(f"[搜索] 「{kw}」返回 {n} 条", *(
+                f"    [{i}] {row['title']} —— {row['author']} (bid={row['bid']})"
+                for i, row in enumerate(self.search_results, 1)))
+            self._set_search_status(f"搜索完成：「{kw}」{n} 条")
             self._update_action_buttons()
             return
 
         if kind == "search_error":
-            self.search_busy = False
-            try:
-                self.btn_search.configure(state="normal")
-            except tk.TclError:
-                pass
             msg = payload.get("message") or "未知错误"
             self._append_log(f"[搜索] 失败：「{payload.get('keyword') or ''}」{msg}")
-            self._set_status(f"搜索失败：{msg}")
+            self._set_search_status(f"搜索失败：{msg}")
             self._update_action_buttons()
             return
 
-        if kind == "progress":
-            done, total, prefix = payload
-            self._progress_set(done, total, prefix)
+        if kind == "report":
+            self.last_report = payload
+            self._update_output_buttons()
+            return
+
+        if kind == "partial":
+            if self.task:
+                self.task["missing"] = payload
             return
 
         if kind == "precheck_done":
@@ -720,11 +697,13 @@ class App:
 
         if kind == "download_done":
             self.last_output = payload.get("path") or ""
-            self._append_log(f"[下载完成] 输出文件：{self.last_output}")
+            missing = (self.task or {}).get("missing", 0)
+            result = f"部分完成，{missing} 章异常" if missing else "下载完成"
+            self._append_log(f"[{result}] 输出文件：{self.last_output}")
             self._update_output_buttons()
-            self._end_task(True, "下载完成")
-            self._set_status(f"下载完成 → {self.last_output}")
-            self._show_done_dialog(payload.get("title") or "", self.last_output)
+            self._end_task(True, result)
+            self._set_status(f"{result} → {self.last_output}")
+            self._show_done_dialog(payload.get("title") or "", self.last_output, result)
             return
 
         if kind == "task_error":
@@ -740,17 +719,21 @@ class App:
                 pass
             return
 
+    def _start_worker(self, name: str, run, action: str) -> str | None:
+        # Tk 在本次回调返回后才处理队列，即使线程立刻完成，也可以等启动成功再设置忙碌状态。
+        try:
+            threading.Thread(target=run, name=f"g-{name}", daemon=True).start()
+        except Exception as exc:
+            msg = f"{action}启动失败（{type(exc).__name__}），请重试"
+            self._append_log(f"[失败] {msg}")
+            return msg
+        return None
+
     # ------------------------------------------------------------ 账号状态
 
     def refresh_account(self) -> None:
         if self.account_busy:
             return
-        self.account_busy = True
-        try:
-            self.btn_acc_refresh.configure(state="disabled")
-            self.acc_label.configure(text="账号：检测中…")
-        except Exception:  # noqa: BLE001
-            pass
         q = self.q
 
         def run() -> None:
@@ -760,20 +743,21 @@ class App:
                 res = {"state": "error", "message": _redact(f"{type(e).__name__}: {e}")}
             q.put(("account", res))
 
-        threading.Thread(target=run, name="g-account", daemon=True).start()
+        if error := self._start_worker("account", run, "账号刷新"):
+            self.acc_label.configure(text=error)
+            return
+        self.account_busy = True
+        try:
+            self.btn_acc_refresh.configure(state="disabled")
+            self.acc_label.configure(text="账号：检测中…")
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------ 书架
 
     def refresh_bookshelf(self) -> None:
         if self.shelf_busy:
             return
-        self.shelf_busy = True
-        try:
-            self.btn_shelf_refresh.configure(state="disabled")
-            self.shelf_lbl.configure(text="加载中…（bookshelf/query 分页拉取）")
-        except Exception:  # noqa: BLE001
-            pass
-        self._append_log("[书架] 正在加载我的书架 …")
         q = self.q
 
         def run() -> None:
@@ -789,7 +773,16 @@ class App:
                 q.put(("bookshelf", {"ok": False,
                                      "error": _redact(f"{type(e).__name__}: {e}")}))
 
-        threading.Thread(target=run, name="g-shelf", daemon=True).start()
+        if error := self._start_worker("shelf", run, "书架刷新"):
+            self.shelf_lbl.configure(text=error)
+            return
+        self.shelf_busy = True
+        try:
+            self.btn_shelf_refresh.configure(state="disabled")
+            self.shelf_lbl.configure(text="加载中…（bookshelf/query 分页拉取）")
+        except Exception:  # noqa: BLE001
+            pass
+        self._append_log("[书架] 正在加载我的书架 …")
 
     # ------------------------------------------------------------ 搜索
 
@@ -805,13 +798,6 @@ class App:
             except tk.TclError:
                 pass
             return
-        self.search_busy = True
-        try:
-            self.btn_search.configure(state="disabled")
-        except Exception:  # noqa: BLE001
-            pass
-        self._set_status(f"搜索中：「{kw}」…")
-        self._append_log(f"[搜索] 关键词「{kw}」…")
         q = self.q
 
         def run() -> None:
@@ -822,104 +808,69 @@ class App:
                 q.put(("search_error", {"keyword": kw,
                                         "message": _redact(f"{type(e).__name__}: {e}")}))
 
-        threading.Thread(target=run, name="g-search", daemon=True).start()
+        if error := self._start_worker("search", run, "搜索"):
+            self._set_search_status(error)
+            return
+        self.search_busy = True
+        try:
+            self.btn_search.configure(state="disabled")
+        except Exception:  # noqa: BLE001
+            pass
+        self._set_search_status(f"搜索中：「{kw}」…")
+        self._append_log(f"[搜索] 关键词「{kw}」…")
 
     # ------------------------------------------------------------ 选中项 / 按钮状态
 
-    def _selected_search_book(self) -> dict | None:
-        try:
-            sel = self.search_tree.selection()
-        except Exception:  # noqa: BLE001
-            return None
-        if not sel:
-            return None
-        iid = str(sel[0])
-        if not iid.startswith("r"):
-            return None
-        try:
-            idx = int(iid[1:])
-        except ValueError:
-            return None
-        if 0 <= idx < len(self.search_results):
-            return self.search_results[idx]
+    @staticmethod
+    def _selected(tree, prefix, rows):
+        selected = tree.selection()
+        if selected:
+            iid = str(selected[0])
+            if iid.startswith(prefix) and iid[1:].isdecimal():
+                index = int(iid[1:])
+                if index < len(rows):
+                    return rows[index]
         return None
 
-    def _selected_shelf_book(self) -> dict | None:
-        try:
-            sel = self.shelf_tree.selection()
-        except Exception:  # noqa: BLE001
-            return None
-        if not sel:
-            return None
-        iid = str(sel[0])
-        if not iid.startswith("s"):
-            return None
-        try:
-            idx = int(iid[1:])
-        except ValueError:
-            return None
-        if 0 <= idx < len(self.shelf_items):
-            return self.shelf_items[idx]
-        return None
+    def _selected_search_book(self):
+        return self._selected(self.search_tree, "r", self.search_results)
 
-    def _on_search_select(self, _event=None) -> None:
+    def _selected_shelf_book(self):
+        return self._selected(self.shelf_tree, "s", self.shelf_items)
+
+    def _on_search_select(self, _event=None):
         b = self._selected_search_book()
-        try:
-            if b:
-                self.target_lbl.configure(
-                    text=f"当前目标：《{b['title']}》 作者：{b['author']}  bid={b['bid']}")
-            else:
-                self.target_lbl.configure(text="当前目标：（未选择，请点选搜索结果）")
-        except Exception:  # noqa: BLE001
-            pass
+        self.target_lbl.configure(text=(
+            f"当前目标：《{b['title']}》 作者：{b['author']}  bid={b['bid']}" if b
+            else "当前目标：（未选择，请点选搜索结果）"))
         self._update_action_buttons()
 
-    def _update_action_buttons(self) -> None:
-        busy = self.task is not None
-        ok_shelf = (not busy) and self._selected_shelf_book() is not None
-        ok_search = (not busy) and self._selected_search_book() is not None
-        for btn, ok in ((self.btn_shelf_pre, ok_shelf), (self.btn_shelf_dl, ok_shelf),
-                        (self.btn_pre_search, ok_search), (self.btn_dl_search, ok_search)):
-            try:
-                btn.configure(state="normal" if ok else "disabled")
-            except Exception:  # noqa: BLE001
-                pass
+    def _update_action_buttons(self):
+        for selected, buttons in (
+            (self._selected_shelf_book, (self.btn_shelf_pre, self.btn_shelf_dl)),
+            (self._selected_search_book, (self.btn_pre_search, self.btn_dl_search)),
+        ):
+            enabled = self.task is None and selected() is not None
+            for button in buttons:
+                button.configure(state="normal" if enabled else "disabled")
 
-    def _update_output_buttons(self) -> None:
-        for btn, path in ((self.btn_open_file, self.last_output),
-                          (self.btn_open_dir, self.last_output),
-                          (self.btn_open_report, self.last_report)):
-            try:
-                btn.configure(state="normal" if path else "disabled")
-            except Exception:  # noqa: BLE001
-                pass
+    def _update_output_buttons(self):
+        for button, path in ((self.btn_open_file, self.last_output),
+                             (self.btn_open_dir, self.last_output),
+                             (self.btn_open_report, self.last_report)):
+            button.configure(state="normal" if path else "disabled")
 
-    # ------------------------------------------------------------ 进度条
+    def _progress_set(self, done: int, total: int, prefix: str = ""):
+        self._progress(f"{prefix}{done}/{total}", done, total)
 
-    def _progress_start(self) -> None:
-        try:
-            self.pbar.stop()
+    def _progress(self, text, value=0, total=None):
+        self.pbar.stop()
+        if total is None:
             self.pbar.configure(mode="indeterminate")
             self.pbar.start(12)
-            self.progress_lbl.configure(text="进行中…")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _progress_set(self, done: int, total: int, prefix: str = "") -> None:
-        try:
-            self.pbar.stop()
-            self.pbar.configure(mode="determinate", maximum=max(1, int(total)), value=int(done))
-            self.progress_lbl.configure(text=f"{prefix}{done}/{total}")
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _progress_finish(self, ok: bool, text: str) -> None:
-        try:
-            self.pbar.stop()
-            self.pbar.configure(mode="determinate", maximum=100, value=(100 if ok else 0))
-            self.progress_lbl.configure(text=text)
-        except Exception:  # noqa: BLE001
-            pass
+        else:
+            self.pbar.configure(mode="determinate", maximum=max(1, total), value=value)
+        self.progress_lbl.configure(text=text)
 
     # ------------------------------------------------------------ 任务：预检 / 下载
 
@@ -930,148 +881,91 @@ class App:
         try:
             n = int(s)
         except ValueError:
-            raise ValueError("max_chapters 必须是整数（0 表示全部章节）")
+            raise ValueError("单次最多章数必须是整数（留空或填 0 表示全部章节）")
         if n < 0:
-            raise ValueError("max_chapters 不能为负数（0 表示全部章节）")
+            raise ValueError("单次最多章数不能为负数（留空或填 0 表示全部章节）")
         return n
 
     def _begin_task(self, kind: str, title: str, bid: str) -> None:
-        self.task = {"kind": kind, "title": title, "bid": str(bid), "started": time.time()}
+        self.task = {"kind": kind, "title": title, "bid": str(bid)}
         self._update_action_buttons()
-        self._progress_start()
+        self._progress("进行中…")
         self._set_status(f"{'逐章预检' if kind == 'precheck' else '下载'}中：《{title}》 bid={bid} …")
 
     def _end_task(self, ok: bool, text: str) -> None:
         self.task = None
-        self._progress_finish(ok, text)
+        self._progress(text, 100 if ok else 0, 100)
         self._update_action_buttons()
 
-    def _warn_busy(self) -> bool:
-        """已有任务在跑时提示并返回 True。"""
-        if self.task is None:
-            return False
-        import tkinter as tk
+    def precheck_from_search(self):
+        self._start_task("precheck", self._selected_search_book())
+
+    def download_from_search(self):
+        self._start_task("download", self._selected_search_book())
+
+    def precheck_from_shelf(self):
+        self._start_task("precheck", self._selected_shelf_book())
+
+    def download_from_shelf(self):
+        self._start_task("download", self._selected_shelf_book())
+
+    def _start_task(self, kind, book) -> None:
         from tkinter import messagebox
-        try:
-            messagebox.showinfo("提示", f"已有任务在运行：{self.task.get('kind')}《{self.task.get('title')}》\n请等待完成后再试。",
-                                parent=self.root)
-        except tk.TclError:
-            pass
-        return True
-
-    # ---- 入口按钮 ----
-
-    def precheck_from_search(self) -> None:
-        b = self._selected_search_book()
-        self._prompt_select(b, "请先在搜索结果中选择一本书（点击表格行）")
-        if b:
-            self._start_precheck(b["bid"], b["title"])
-
-    def download_from_search(self) -> None:
-        b = self._selected_search_book()
-        self._prompt_select(b, "请先在搜索结果中选择一本书（点击表格行）")
-        if b:
-            self._start_download(b["bid"], b["title"])
-
-    def precheck_from_shelf(self) -> None:
-        b = self._selected_shelf_book()
-        self._prompt_select(b, "请先在书架列表中选择一本书（点击表格行）")
-        if b:
-            self._start_precheck(b["bid"], b["title"])
-
-    def download_from_shelf(self) -> None:
-        b = self._selected_shelf_book()
-        self._prompt_select(b, "请先在书架列表中选择一本书（点击表格行）")
-        if b:
-            self._start_download(b["bid"], b["title"])
-
-    def _prompt_select(self, book, msg: str) -> None:
-        if book:
+        if self.task:
+            messagebox.showinfo("提示", f"《{self.task['title']}》正在处理，请等待完成。", parent=self.root)
             return
-        from tkinter import messagebox
-        try:
-            messagebox.showinfo("提示", msg, parent=self.root)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def _start_precheck(self, bid: str, title: str) -> None:
-        from tkinter import messagebox
-        if self._warn_busy():
+        if not book:
+            messagebox.showinfo("提示", "请先点击表格行选择一本书", parent=self.root)
             return
-        try:
-            max_ch = self._parse_max_chapters()
-        except ValueError as e:
-            messagebox.showwarning("参数错误", str(e), parent=self.root)
-            return
-        bid = str(bid or "").strip()
+        bid = str(book.get("bid") or "").strip()
         if not bid:
             messagebox.showwarning("提示", "缺少 book id (bid)", parent=self.root)
             return
+        try:
+            limit = self._parse_max_chapters()
+        except ValueError as e:
+            messagebox.showwarning("参数错误", str(e), parent=self.root)
+            self.max_entry.focus_set()
+            self.max_entry.selection_range(0, "end")
+            return
+        title = book.get("title") or ""
         disp = title or bid
-        self._begin_task("precheck", disp, bid)
-        scope_txt = f"前 {max_ch} 章" if max_ch > 0 else "全部章节"
-        self._append_log(f"[预检] 开始：《{disp}》 bid={bid}，范围：{scope_txt}（只读，不写正文）")
-        q = self.q
+        send = self.q.put
 
-        def run() -> None:
+        def run():
             try:
                 client = vip.Client(vip.load_cookies())
+                if kind == "download":
+                    out = core.download_book(client, bid, title, limit, notify=send)
+                    send(("download_done", {"bid": bid, "title": disp, "path": out}))
+                    return
                 chapters = client.chapters(bid)
                 if not chapters:
                     raise RuntimeError("目录为空")
-                ttl = title
-                if not ttl:
+                name = title
+                if not name:
                     try:
-                        ttl = client.detail(bid).get("title") or str(bid)
-                    except Exception:  # noqa: BLE001
-                        ttl = str(bid)
-                scope = chapters[:max_ch] if max_ch > 0 else chapters
-                step = max(1, len(scope) // 100)
+                        name = client.detail(bid).get("title") or bid
+                    except Exception:
+                        name = bid
+                report = pre.precheck_book(
+                    client, bid, chapters[:limit] if limit else chapters, title=name,
+                    progress=lambda n, total: send(("progress", (n, total, "预检 "))))
+                send(("precheck_done", {"bid": bid, "title": name, "path": pre.save_report(report),
+                                        "line": pre.summary_line(report),
+                                        "total": report["total"], "counts": report["counts"]}))
+            except Exception as e:
+                send(("task_error", {"kind": kind, "title": disp,
+                                     "message": _redact(f"{type(e).__name__}: {e}")}))
 
-                def prog(done: int, total: int) -> None:
-                    if done == total or done % step == 0:
-                        q.put(("progress", (done, total, "预检 ")))
-
-                report = pre.precheck_book(client, bid, scope, title=ttl, progress=prog)
-                path = pre.save_report(report)
-                q.put(("precheck_done", {"bid": bid, "title": ttl, "path": path,
-                                         "line": pre.summary_line(report),
-                                         "total": len(scope), "counts": report["counts"]}))
-            except Exception as e:  # noqa: BLE001
-                q.put(("task_error", {"kind": "precheck", "title": disp,
-                                      "message": _redact(f"{type(e).__name__}: {e}")}))
-
-        threading.Thread(target=run, name="g-precheck", daemon=True).start()
-
-    def _start_download(self, bid: str, title: str) -> None:
-        from tkinter import messagebox
-        if self._warn_busy():
+        label = "预检" if kind == "precheck" else "下载"
+        if error := self._start_worker(kind, run, label):
+            self._progress("启动失败", 0, 100)
+            self._set_status(error)
             return
-        try:
-            max_ch = self._parse_max_chapters()
-        except ValueError as e:
-            messagebox.showwarning("参数错误", str(e), parent=self.root)
-            return
-        bid = str(bid or "").strip()
-        if not bid:
-            messagebox.showwarning("提示", "缺少 book id (bid)", parent=self.root)
-            return
-        disp = title or bid
-        self._begin_task("download", disp, bid)
-        self._append_log(f"[下载] 开始：《{disp}》 bid={bid}，max_chapters={max_ch}"
-                         f"（{'0=全部章节' if max_ch == 0 else f'前 {max_ch} 章'}）")
-        q = self.q
-
-        def run() -> None:
-            try:
-                client = vip.Client(vip.load_cookies())
-                out = core.download_book(client, bid, title, max_ch)
-                q.put(("download_done", {"bid": bid, "title": disp, "path": out}))
-            except Exception as e:  # noqa: BLE001
-                q.put(("task_error", {"kind": "download", "title": disp,
-                                      "message": _redact(f"{type(e).__name__}: {e}")}))
-
-        threading.Thread(target=run, name="g-download", daemon=True).start()
+        self._begin_task(kind, disp, bid)
+        scope = f"前 {limit} 章" if limit else "全部章节"
+        self._append_log(f"[{label}] 开始：《{disp}》 bid={bid}，范围：{scope}")
 
     # ------------------------------------------------------------ 产物打开
 
@@ -1088,28 +982,16 @@ class App:
         except Exception as e:  # noqa: BLE001
             messagebox.showerror("打开失败", f"{target}\n{e}", parent=self.root)
 
-    def open_last_output(self) -> None:
-        if not self.last_output:
-            from tkinter import messagebox
-            messagebox.showinfo("提示", "还没有下载产物", parent=self.root)
-            return
+    def open_last_output(self):
         self._open_target(self.last_output, "输出文件")
 
-    def open_last_output_dir(self) -> None:
-        if not self.last_output:
-            from tkinter import messagebox
-            messagebox.showinfo("提示", "还没有下载产物", parent=self.root)
-            return
+    def open_last_output_dir(self):
         self._open_target(os.path.dirname(self.last_output), "输出目录")
 
-    def open_last_report(self) -> None:
-        if not self.last_report:
-            from tkinter import messagebox
-            messagebox.showinfo("提示", "还没有预检报告", parent=self.root)
-            return
+    def open_last_report(self):
         self._open_target(self.last_report, "预检报告")
 
-    def _show_done_dialog(self, title: str, path: str) -> None:
+    def _show_done_dialog(self, title: str, path: str, result="下载完成") -> None:
         import tkinter as tk
         import tkinter.ttk as ttk
 
@@ -1117,19 +999,19 @@ class App:
             win = tk.Toplevel(self.root)
         except tk.TclError:
             return
-        win.title("下载完成")
+        win.title(result)
         win.transient(self.root)
         win.resizable(False, False)
         frm = ttk.Frame(win, padding=16)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text=f"《{title}》下载完成",
+        ttk.Label(frm, text=f"《{title}》{result}",
                   font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
         ttk.Label(frm, text="输出文件：").pack(anchor="w", pady=(10, 0))
         ttk.Label(frm, text=path, wraplength=560, justify="left").pack(anchor="w")
         btns = ttk.Frame(frm)
         btns.pack(anchor="e", pady=(14, 0))
-        ttk.Button(btns, text="打开文件", command=self.open_last_output).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="打开目录", command=self.open_last_output_dir).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="打开文件", command=lambda: self._open_target(path, "输出文件")).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="打开目录", command=lambda: self._open_target(os.path.dirname(path), "输出目录")).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="关闭", command=win.destroy).pack(side="left")
         try:
             win.update_idletasks()
